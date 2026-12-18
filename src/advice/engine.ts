@@ -2,6 +2,7 @@
 // 由 legacy/index.legacy.html 的 S6 段平移而来
 import { CONFIG } from '@/domain/config'
 import { UTIL } from '@/domain/util'
+import { GRAPH } from '@/advice/derive'
 import type { Advice, CardDef, DB, Entry, Signal } from '@/domain/types'
 
 
@@ -106,7 +107,8 @@ export const ENGINE = {
           var item = db.days[dayKey];
           return item && item.entries.length > 0;
         }),
-        recentAdviceTexts: recentAdviceTexts
+        recentAdviceTexts: recentAdviceTexts,
+        tds: GRAPH.adviceSignals(db, key)
       };
     },
     card: function (config: CardDef): CardDef {
@@ -115,6 +117,7 @@ export const ENGINE = {
         kind: config.kind,
         priority: config.priority,
         usePoint: config.usePoint === true,
+        nodeId: config.nodeId,
         when: config.when,
         text: config.text,
         action: config.action,
@@ -129,6 +132,108 @@ export const ENGINE = {
         return '今天的分是 ' + sig.score + '，归因是「' + sig.cause + '」';
       };
       return [
+        // ===== 10.5 TDS 推进建议：5 张 TDS 参照卡排在最前；图里没有节点时不会触发 =====
+        ENGINE.card({
+          anchor: 'tds-maybe', kind: 'content', priority: 0,
+          when: function (sig) { return !!(sig.tds && sig.tds.maybe); },
+          nodeId: function (sig) { return sig.tds && sig.tds.maybe ? sig.tds.maybe.node.id : ''; },
+          text: function (sig) {
+            var mb = sig.tds!.maybe!;
+            if (mb.next) return '「' + GRAPH.short(mb.node.text, 8) + '」可能学完了，去学下一格「' + GRAPH.short(mb.next.text, 8) + '」';
+            return '「' + GRAPH.short(mb.node.text, 8) + '」可能学完了，可以把它标成已掌握';
+          },
+          action: function (sig) {
+            var mb = sig.tds!.maybe!;
+            return mb.next ? '学「' + GRAPH.short(mb.next.text, 8) + '」' : '标成已掌握';
+          },
+          duration: '25 分钟',
+          success: '能合上书讲清这一格',
+          reason: function (sig) {
+            var mb = sig.tds!.maybe!, why;
+            if (mb.term && mb.term !== mb.node.text) why = '今天写到了「' + mb.term + '」，系统判断「' + mb.node.text + '」这一格可能学完了';
+            else why = '今天写到了「' + mb.node.text + '」，系统判断这一格可能学完了';
+            if (mb.next) {
+              why += '；同属「' + (mb.parent ? mb.parent.text : '根') + '」的下一格是「' + mb.next.text + '」';
+              if (mb.nextLs.length) why += '，它下面有细项：' + mb.nextLs.map(function (l) { return l.text; }).join('、');
+            } else {
+              why += '；接受后这一格记为已掌握';
+            }
+            return why;
+          },
+          basis: function (sig) { return [sig.key]; }
+        }),
+        ENGINE.card({
+          anchor: 'tds-next', kind: 'content', priority: 0,
+          when: function (sig) { return !!(sig.tds && sig.tds.next); },
+          text: function (sig) {
+            var nx = sig.tds!.next!;
+            if (nx.toLs.length) return '下一格学「' + GRAPH.short(nx.to.text, 8) + '」，先点名细项「' + GRAPH.short(nx.toLs[0].text, 8) + '」';
+            return '「' + GRAPH.short(nx.from.text, 8) + '」已掌握，下一格学「' + GRAPH.short(nx.to.text, 8) + '」';
+          },
+          action: function (sig) { return '学「' + GRAPH.short(sig.tds!.next!.to.text, 8) + '」'; },
+          duration: '25 分钟',
+          success: '学完并写一行记录',
+          reason: function (sig) {
+            var nx = sig.tds!.next!;
+            var why = '「' + nx.from.text + '」已掌握，同属「' + (nx.parent ? nx.parent.text : '根') + '」的下一格是「' + nx.to.text + '」';
+            if (nx.toLs.length) why += '，它下面有细项：' + nx.toLs.map(function (l) { return l.text; }).join('、');
+            return why;
+          },
+          basis: function (sig) { return [sig.key]; }
+        }),
+        ENGINE.card({
+          anchor: 'tds-unmastered', kind: 'method', priority: 0,
+          when: function (sig) { return !!(sig.tds && sig.tds.unmastered); },
+          text: function (sig) {
+            var u = sig.tds!.unmastered!;
+            if (u.ls.length) return '回到「' + GRAPH.short(u.node.text, 8) + '」，先过一遍它的细项「' + GRAPH.short(u.ls[0].text, 8) + '」';
+            return '回到「' + GRAPH.short(u.node.text, 8) + '」，只做前 15 分钟那一步';
+          },
+          action: function (sig) {
+            var u = sig.tds!.unmastered!;
+            return u.ls.length ? '先过「' + GRAPH.short(u.ls[0].text, 8) + '」' : '回到「' + GRAPH.short(u.node.text, 8) + '」';
+          },
+          duration: '15 分钟',
+          success: '过完一遍并写一行',
+          reason: function (sig) {
+            var u = sig.tds!.unmastered!;
+            return '「' + u.node.text + '」标了「未掌握」' + (u.ls.length ? '，它下面有细项：' + u.ls.map(function (l) { return l.text; }).join('、') : '');
+          },
+          basis: function (sig) { return [sig.key]; }
+        }),
+        ENGINE.card({
+          anchor: 'tds-key', kind: 'method', priority: 0,
+          when: function (sig) { return !!(sig.tds && sig.tds.key); },
+          text: function (sig) {
+            var k = sig.tds!.key!;
+            if (k.ls.length) return '「' + GRAPH.short(k.node.text, 8) + '」是重点，先点名细项「' + GRAPH.short(k.ls[0].text, 8) + '」';
+            return '把「' + GRAPH.short(k.node.text, 8) + '」拆得更细，拆到今天能动手的一格';
+          },
+          action: function (sig) { return '拆细「' + GRAPH.short(sig.tds!.key!.node.text, 8) + '」'; },
+          duration: '15 分钟',
+          success: '拆出能动手的一格',
+          reason: function (sig) {
+            var k = sig.tds!.key!;
+            return '「' + k.node.text + '」标了「重点」' + (k.ls.length ? '，它下面有细项：' + k.ls.map(function (l) { return l.text; }).join('、') : '，可以再拆出它的细项 L');
+          },
+          basis: function (sig) { return [sig.key]; }
+        }),
+        ENGINE.card({
+          anchor: 'tds-climb', kind: 'content', priority: 0,
+          when: function (sig) { return !!(sig.tds && sig.tds.climb); },
+          text: function (sig) {
+            var c = sig.tds!.climb!;
+            return '「' + GRAPH.short(c.done.text, 8) + '」下的 D 都掌握了，下一站「' + GRAPH.short(c.target.text, 8) + '」';
+          },
+          action: function (sig) { return '学「' + GRAPH.short(sig.tds!.climb!.target.text, 8) + '」'; },
+          duration: '25 分钟',
+          success: '学完并写一行记录',
+          reason: function (sig) {
+            var c = sig.tds!.climb!;
+            return '「' + c.done.text + '」下的 D 都已掌握，往上一层轮到「' + c.area.text + '」里的「' + c.target.text + '」';
+          },
+          basis: function (sig) { return [sig.key]; }
+        }),
         ENGINE.card({
           anchor: 'point', kind: 'method', priority: 1, usePoint: true,
           when: function (sig) { return !!sig.point; },
@@ -282,6 +387,7 @@ export const ENGINE = {
         reason: card.reason(sig),
         basis: (card.basis ? card.basis(sig) : [sig.key]).filter(UTIL.isDayKey),
         anchor: card.anchor,
+        tdsMarkNode: (card.anchor === 'tds-maybe' && typeof card.nodeId === 'function') ? card.nodeId(sig) : '',
         state: 'offered',
         remindDate: '',
         expireAt: UTIL.endOfDayISO(sig.key),

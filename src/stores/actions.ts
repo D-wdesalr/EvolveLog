@@ -7,6 +7,7 @@ import { STATE, pushNotice } from '@/stores/state'
 import { ENGINE } from '@/advice/engine'
 import { DERIVE, GRAPH } from '@/advice/derive'
 import { RENDER } from '@/ui/render'
+import type { GraphMark, GraphNode, GraphRole } from '@/domain/types'
 
 // F3/R5 · 节流计时器、失败标志与回滚快照只活在内存里，不进 localStorage
 var saveTimer: number | null = null;
@@ -133,14 +134,10 @@ export const ACTIONS = {
       if (!clean) return null;
       return ACTIONS.mutate(function () {
         var day = ACTIONS.todayDay();
-        if (options.main === true) {
-          day.entries.forEach(function (entry) { entry.main = false; });
-        }
         var fromAdvice = options.source === 'advice';
         var entry = {
           id: ACTIONS.freshEntryId(),
           text: clean,
-          main: options.main === true,
           at: UTIL.nowHM(),
           source: fromAdvice ? 'advice' : 'manual',
           adviceId: fromAdvice && typeof options.adviceId === 'string' ? options.adviceId : ''
@@ -166,23 +163,6 @@ export const ACTIONS = {
         target.entries = target.entries.filter(function (entry) { return entry.id !== id; });
         return true;
       }, { fallback: false });
-    },
-    setMain: function (id) {
-      var day = STATE.db.days[UTIL.today()];
-      if (!day) return;
-      var target = null;
-      day.entries.forEach(function (entry) {
-        if (entry.id === id) target = entry;
-      });
-      if (!target) return;
-      ACTIONS.mutate(function () {
-        if (target.main) {
-          target.main = false;
-        } else {
-          day.entries.forEach(function (entry) { entry.main = entry.id === id; });
-        }
-        return true;
-      }, { defer: true });
     },
     setScore: function (score) {
       if (!Number.isInteger(score) || score < 1 || score > 5) return;
@@ -254,7 +234,16 @@ export const ACTIONS = {
         found.advice.remindDate = remindDate;
         found.advice.expireAt = UTIL.endOfDayISO(remindDate);
         found.advice.skipReason = '';
-        return { ok: true, advice: found.advice };
+        /* 10.5 ·「可能学完了」的建议：用户接受才把对应 D 记为已掌握，不接受不改任何数据 */
+        var marked = null;
+        if (found.advice.anchor === 'tds-maybe' && found.advice.tdsMarkNode) {
+          var tn = ACTIONS.graphFindNode(found.advice.tdsMarkNode);
+          if (tn && tn.role === 'D' && tn.mark !== 'mastered') {
+            tn.mark = 'mastered';
+            marked = tn.text;
+          }
+        }
+        return { ok: true, advice: found.advice, marked: marked };
       }, { fallback: { ok: false, reason: 'persist' } });
     },
     skip: function (id, reason) {
@@ -284,55 +273,155 @@ export const ACTIONS = {
       ACTIONS.persist();
       return entry;
     },
-    setWeeklyWill: function (will) {
+    // 第二参数只为「周回顾切到历史周」服务：不传仍写本周，旧调用零改动
+    setWeeklyWill: function (will, weekKey?: string) {
       if (!Number.isInteger(will) || will < 1 || will > 3) return { ok: false, reason: 'value' };
-      var weekKey = UTIL.isoWeek(UTIL.parseDayKey(UTIL.today()));
-      STATE.db.weeklies[weekKey] = { will: will };
+      var current = UTIL.isoWeek(UTIL.parseDayKey(UTIL.today()));
+      var key = typeof weekKey === 'string' && /^\d{4}-W\d{2}$/.test(weekKey) ? weekKey : current;
+      if (key > current) return { ok: false, reason: 'week' };
+      STATE.db.weeklies[key] = { will: will };
       ACTIONS.persist();
-      return { ok: true, weekKey: weekKey, will: will };
+      return { ok: true, weekKey: key, will: will };
     },
-    link: function (from, to, kind) {
-      if (kind !== 'cause' && kind !== 'expand') return { ok: false, reason: 'kind' };
-      if (typeof from !== 'string' || !from || typeof to !== 'string' || !to) return { ok: false, reason: 'node' };
-      if (from === to) return { ok: false, reason: 'node' };
-      var view = GRAPH.view(STATE.db, STATE.ui, UTIL.today());
-      if (!view.nodeById[from] || !view.nodeById[to]) return { ok: false, reason: 'node' };
-
-      var edges = STATE.db.graph.edges;
-      var occupied = null;
-      for (var i = 0; i < edges.length; i += 1) {
-        if (edges[i].from === from && edges[i].kind === kind) {
-          occupied = edges[i];
-          break;
+    // ============ TDS 图节点操作 ============
+    graphNewId: function () {
+      var id = 'gn-' + STATE.db.meta.nextGraphId;
+      STATE.db.meta.nextGraphId += 1;
+      return id;
+    },
+    graphFindNode: function (id) {
+      if (!id) return null;
+      var nodes = STATE.db.graph.nodes;
+      for (var i = 0; i < nodes.length; i += 1) {
+        if (nodes[i].id === id) return nodes[i];
+      }
+      return null;
+    },
+    graphAddNode: function (parentId: string, role?: GraphRole, text?: string): { ok: boolean; reason?: string; node?: GraphNode } {
+      var parent = parentId ? ACTIONS.graphFindNode(parentId) : null;
+      if (parentId && !parent) return { ok: false, reason: 'parent' };
+      if (parent && parent.role === 'L') return { ok: false, reason: 'parent-l' };
+      var finalRole: GraphRole = (role === 'D' || role === 'L' || role === 'S') ? role : 'S';
+      if (finalRole === 'L' && (!parent || parent.role !== 'D')) return { ok: false, reason: 'role-l' };
+      var rawText = String(text == null ? '' : text).trim();
+      var clean = UTIL.truncate(rawText || '新的一格', 40);
+      var nodeId = ACTIONS.graphNewId();
+      return ACTIONS.mutate(function () {
+        var node: GraphNode = {
+          id: nodeId,
+          parentId: parentId || '',
+          text: clean,
+          role: finalRole,
+          mark: '',
+          collapsed: false,
+          createdAt: UTIL.nowISO()
+        };
+        /* 新节点落在折叠的分支里时，把祖先一路展开，保证它看得见 */
+        var cursor = node.parentId;
+        while (cursor) {
+          var ancestor = ACTIONS.graphFindNode(cursor);
+          if (!ancestor) break;
+          ancestor.collapsed = false;
+          cursor = ancestor.parentId;
         }
-      }
-      if (occupied) {
-        if (occupied.to === to) return { ok: true, edge: occupied, noop: true };
-        return { ok: false, reason: 'occupied' };
-      }
-
-      var edge = {
-        id: UTIL.uid('g'),
-        from: from,
-        to: to,
-        kind: kind,
-        locked: true,
-        createdAt: UTIL.nowISO()
-      };
-      edges.push(edge);
-      // R5 · 写盘失败由 persist 统一回滚到基线与阻断提示，这里不再手写 filter
-      if (!ACTIONS.persist()) return { ok: false, reason: 'persist' };
-      return { ok: true, edge: edge };
+        STATE.db.graph.nodes.push(node);
+        return { ok: true, node: node };
+      }, { fallback: { ok: false, reason: 'persist' } });
     },
-    unlink: function (edgeId) {
-      if (typeof edgeId !== 'string' || !edgeId) return false;
-      var before = STATE.db.graph.edges.length;
-      STATE.db.graph.edges = STATE.db.graph.edges.filter(function (edge) {
-        return edge.id !== edgeId;
+    graphRenameNode: function (id: string, text: string): { ok: boolean; reason?: string; node?: GraphNode } {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node) return { ok: false, reason: 'missing' };
+      var clean = String(text == null ? '' : text).trim();
+      if (!clean) return { ok: false, reason: 'empty' };
+      if (UTIL.charCount(clean) > 40) return { ok: false, reason: 'long' };
+      if (clean === node.text) return { ok: false, reason: 'same' };
+      return ACTIONS.mutate(function () {
+        node.text = clean;
+        return { ok: true, node: node };
+      }, { fallback: { ok: false, reason: 'persist' } });
+    },
+    graphSetRole: function (id: string, role: GraphRole): { ok: boolean; reason?: string; node?: GraphNode } {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node) return { ok: false, reason: 'missing' };
+      if (role !== 'S' && role !== 'D' && role !== 'L') return { ok: false, reason: 'invalid' };
+      if (node.role === role) return { ok: false, reason: 'same' };
+      var parent = node.parentId ? ACTIONS.graphFindNode(node.parentId) : null;
+      var kids = STATE.db.graph.nodes.filter(function (n) { return n.parentId === node.id; });
+      if (role === 'L') {
+        if (!parent || parent.role !== 'D') return { ok: false, reason: 'parent-not-d' };
+        if (kids.length) return { ok: false, reason: 'has-kids' };
+      }
+      if (role === 'D' && kids.some(function (c) { return c.role !== 'L'; })) {
+        return { ok: false, reason: 'has-kids' };
+      }
+      if (role === 'S' && node.role === 'D' && kids.some(function (c) { return c.role === 'L'; })) {
+        return { ok: false, reason: 'has-l' };
+      }
+      return ACTIONS.mutate(function () {
+        node.role = role;
+        if (role !== 'D') node.mark = '';
+        return { ok: true, node: node };
+      }, { fallback: { ok: false, reason: 'persist' } });
+    },
+    graphSetMark: function (id: string, mark: GraphMark): { ok: boolean; reason?: string; next?: GraphMark; node?: GraphNode } {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node || node.role !== 'D') return { ok: false, reason: 'role' };
+      var valid = ['', 'key', 'unmastered', 'mastered'];
+      if (valid.indexOf(mark) === -1) return { ok: false, reason: 'invalid' };
+      var next: GraphMark = node.mark === mark ? '' : mark;
+      return ACTIONS.mutate(function () {
+        node.mark = next;
+        return { ok: true, next: next, node: node };
+      }, { fallback: { ok: false, reason: 'persist' } });
+    },
+    graphToggleCollapse: function (id: string) {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node) return false;
+      var kids = STATE.db.graph.nodes.filter(function (n) { return n.parentId === node.id; });
+      if (!kids.length) return false;
+      return ACTIONS.mutate(function () {
+        node.collapsed = !node.collapsed;
+        return true;
+      }, { defer: true, fallback: false });
+    },
+    graphMoveNode: function (id: string, dir: number): { ok: boolean; reason?: string } {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node) return { ok: false, reason: 'missing' };
+      var step = dir < 0 ? -1 : 1;
+      var sibs = STATE.db.graph.nodes.filter(function (n) {
+        return (n.parentId || '') === (node.parentId || '');
       });
-      if (STATE.db.graph.edges.length === before) return false;
-      ACTIONS.persist();
-      return true;
+      var pos = sibs.indexOf(node);
+      var target = pos + step;
+      if (target < 0 || target >= sibs.length) {
+        return { ok: false, reason: step < 0 ? 'first' : 'last' };
+      }
+      var other = sibs[target];
+      return ACTIONS.mutate(function () {
+        var nodes = STATE.db.graph.nodes;
+        var a = nodes.indexOf(node);
+        var b = nodes.indexOf(other);
+        nodes[a] = other;
+        nodes[b] = node;
+        return { ok: true };
+      }, { fallback: { ok: false, reason: 'persist' } });
+    },
+    graphDeleteNode: function (id: string): { ok: boolean; reason?: string; removed?: number } {
+      var node = ACTIONS.graphFindNode(id);
+      if (!node) return { ok: false, reason: 'missing' };
+      return ACTIONS.mutate(function () {
+        var ids = GRAPH.subtreeIds(STATE.db.graph.nodes, id);
+        var toDelete: Record<string, boolean> = {};
+        ids.forEach(function (item) { toDelete[item] = true; });
+        STATE.db.graph.nodes = STATE.db.graph.nodes.filter(function (n) {
+          return !toDelete[n.id];
+        });
+        return { ok: true, removed: ids.length };
+      }, { fallback: { ok: false, reason: 'persist' } });
+    },
+    graphSetSelected: function (id) {
+      if (typeof id !== 'string') return;
+      STATE.ui.graphSelectedId = id;
     },
     setTheme: function (themeId) {
       var exists = CONFIG.THEMES.some(function (theme) { return theme.id === themeId; });
@@ -372,7 +461,6 @@ export const ACTIONS = {
     },
     sampleDB: function (todayKey) {
       var base = UTIL.parseDayKey(todayKey);
-      var mondayKey = UTIL.dayKey(UTIL.startOfWeek(base));
       var sample = STORE.emptyDB();
       var offsets = [55, 53, 51, 49, 47, 45, 43, 41, 39, 37, 35, 33, 31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 4, 3, 2, 1, 0];
       var texts = [
@@ -388,18 +476,15 @@ export const ACTIONS = {
         '头结点指针总是接错', '再读链表插入的示例', '链表插入卡在头结点指针'
       ];
       var scores = [4, 3, 5, 2, 4, 3, 1, 5, 4, 2, 3, 5, 4, 3, 2, 4, 5, 1, 3, 4, 2, 5, 4, 3, 5, 4, 3, 2, 4, 4];
-      var keyByOffset = {};
-      var entryByOffset = {};
+      var keyByOffset: Record<number, string> = {};
 
       offsets.forEach(function (offset, index) {
         var key = UTIL.dayKey(UTIL.addDays(base, -offset));
         var day = STORE.emptyDay(key);
         var entryId = 'sample-e' + UTIL.pad(index + 1);
-        var isMain = offset === 0 || ([1, 2, 3, 4].indexOf(offset) > -1 && key >= mondayKey);
         day.entries.push({
           id: entryId,
           text: texts[index],
-          main: isMain,
           at: UTIL.pad(20 + (index % 4)) + ':' + (index % 2 ? '10' : '40'),
           source: 'manual',
           adviceId: ''
@@ -409,7 +494,6 @@ export const ACTIONS = {
         day.sealed = offset > 0;
         sample.days[key] = day;
         keyByOffset[offset] = key;
-        entryByOffset[offset] = entryId;
       });
 
       var extraOffsets = [0, 1, 2, 3, 4, 7, 9, 11, 13, 15];
@@ -423,7 +507,6 @@ export const ACTIONS = {
         sample.days[keyByOffset[offset]].entries.push({
           id: 'sample-e' + (31 + index),
           text: extraTexts[index],
-          main: false,
           at: UTIL.pad(21 + (index % 3)) + ':20',
           source: doneEntry ? 'advice' : 'manual',
           adviceId: doneEntry ? 'sample-a-done' : ''
@@ -479,21 +562,19 @@ export const ACTIONS = {
         '把链表插入写成三行步骤', '写三行链表插入', 'expired', keyByOffset[1]);
       sample.days[keyByOffset[2]].advices = [done, expired];
 
-      var centerNode = GRAPH.mainNodeId(entryByOffset[0]);
-      var previousMains = [1, 2, 3, 4].filter(function (offset) {
-        return keyByOffset[offset] >= mondayKey;
-      });
-      if (previousMains.length) {
-        var causeOffset = previousMains.length >= 2 ? 2 : 1;
-        sample.graph.edges.push({
-          id: 'sample-g-cause',
-          from: centerNode,
-          to: GRAPH.mainNodeId(entryByOffset[causeOffset]),
-          kind: 'cause',
-          locked: true,
-          createdAt: UTIL.endOfDayISO(todayKey)
-        });
-      }
+      // 示例 TDS 图：Java实习（根） → 背八股（S） → 并发（D·unmastered）→ threadlocal（L）
+      //                                            → 基本（D·mastered）
+      sample.graph.nodes = [
+        { id: 'sample-gn-1', parentId: '', text: 'Java实习', role: 'S', mark: '', collapsed: false },
+        { id: 'sample-gn-2', parentId: 'sample-gn-1', text: '背八股', role: 'S', mark: '', collapsed: false },
+        { id: 'sample-gn-3', parentId: 'sample-gn-2', text: '基本', role: 'D', mark: 'mastered', collapsed: false },
+        { id: 'sample-gn-4', parentId: 'sample-gn-2', text: '并发', role: 'D', mark: 'unmastered', collapsed: false },
+        { id: 'sample-gn-5', parentId: 'sample-gn-4', text: 'threadlocal', role: 'L', mark: '', collapsed: false },
+        { id: 'sample-gn-6', parentId: 'sample-gn-4', text: 'synchronized', role: 'L', mark: '', collapsed: false },
+        { id: 'sample-gn-7', parentId: 'sample-gn-1', text: '数据库', role: 'S', mark: '', collapsed: true },
+        { id: 'sample-gn-8', parentId: 'sample-gn-7', text: '索引原理', role: 'D', mark: '', collapsed: false }
+      ];
+      sample.meta.nextGraphId = 100;
 
       sample.settings.onboarded = true;
       sample.settings.sampleInjected = true;
@@ -513,14 +594,19 @@ export const ACTIONS = {
           next.days[key] = sample.days[key];
           injectedDays.push(key);
         });
-        sample.graph.edges.forEach(function (edge) {
-          if (GRAPH.resolve(next, UTIL.today(), edge.from) && GRAPH.resolve(next, UTIL.today(), edge.to)) {
-            next.graph.edges.push(edge);
+        // 合并示例 graph.nodes（去重 id）
+        var existingIds: Record<string, boolean> = {};
+        next.graph.nodes.forEach(function (n) { existingIds[n.id] = true; });
+        sample.graph.nodes.forEach(function (n) {
+          if (!existingIds[n.id]) {
+            next.graph.nodes.push(n);
+            existingIds[n.id] = true;
           }
         });
         next.settings.sampleDays = next.settings.sampleDays.concat(injectedDays);
         next.settings.sampleInjected = injectedDays.length > 0;
         next.meta.nextEntryId = Math.max(next.meta.nextEntryId, sample.meta.nextEntryId);
+        next.meta.nextGraphId = Math.max(next.meta.nextGraphId, sample.meta.nextGraphId);
       }
       next.settings.onboarded = true;
       STATE.db = STORE.sanitize(next);
@@ -563,8 +649,8 @@ export const ACTIONS = {
       var before = STATE.db;
       var next = STORE.sanitize(STATE.db);
       var sampleDays = next.settings.sampleDays.slice();
-      var daySet = {};
-      var sampleAdviceIds = {};
+      var daySet: Record<string, boolean> = {};
+      var sampleAdviceIds: Record<string, boolean> = {};
       sampleDays.forEach(function (key) { daySet[key] = true; });
       Object.keys(next.days).forEach(function (key) {
         next.days[key].advices.forEach(function (item) {
@@ -578,16 +664,9 @@ export const ACTIONS = {
         day.advices = day.advices.filter(function (item) { return item.id.indexOf('sample-a-') !== 0; });
         if (!day.entries.length && !day.advices.length) delete next.days[key];
       });
-      function isSampleNode(id) {
-        if (typeof id !== 'string') return false;
-        if (id.indexOf('n-ent:sample-e') === 0 || id.indexOf('n-adv:sample-a-') === 0) return true;
-        if (id.indexOf('n-pt:') !== 0) return false;
-        var rest = id.slice(5);
-        var split = rest.indexOf(':');
-        return split > -1 && daySet[rest.slice(0, split)] === true;
-      }
-      next.graph.edges = next.graph.edges.filter(function (edge) {
-        return !isSampleNode(edge.from) && !isSampleNode(edge.to);
+      // 清理示例 graph.nodes：id 以 sample-gn- 开头的
+      next.graph.nodes = next.graph.nodes.filter(function (n) {
+        return n.id.indexOf('sample-gn-') !== 0;
       });
       next.settings.dismissed = next.settings.dismissed.filter(function (id) {
         return !sampleAdviceIds[id] && id.indexOf('sample-a-') !== 0;

@@ -5,8 +5,8 @@ import type { DB } from '@/domain/types'
 export interface UIState {
   page: string
   draft: string
-  composerMain: boolean
   composing: boolean
+  weeklyOffset: number
   expandedDates: string[]
   streamFilter: string
   deleteConfirm: string
@@ -16,12 +16,10 @@ export interface UIState {
   settledOn: string
   notices: string[]
   themeOpen: boolean
-  center: string
-  centerTrail: string[]
-  tdsEdges: any[]
-  tdsUndo: any
-  tdsDrag: any
-  dragClickGuard: boolean
+  graphSelectedId: string
+  graphEditing: string
+  graphConfirm: { id: string; action: string } | null
+  graphDelAsk: boolean
   settingsModal: string
   exportText: string
   exportNote: string
@@ -44,8 +42,8 @@ export const STATE: { db: DB | null; ui: UIState } = {
     ui: {
       page: 'today',
       draft: '',
-      composerMain: false,
       composing: false,
+      weeklyOffset: 0,
       expandedDates: [],
       streamFilter: 'all',
       deleteConfirm: '',
@@ -55,12 +53,10 @@ export const STATE: { db: DB | null; ui: UIState } = {
       settledOn: '',
       notices: [],
       themeOpen: false,
-      center: '',
-      centerTrail: [],
-      tdsEdges: [],
-      tdsUndo: null,
-      tdsDrag: null,
-      dragClickGuard: false,
+      graphSelectedId: '',
+      graphEditing: '',
+      graphConfirm: null,
+      graphDelAsk: false,
       settingsModal: '',
       exportText: '',
       exportNote: '',

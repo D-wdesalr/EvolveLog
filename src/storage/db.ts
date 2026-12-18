@@ -1,8 +1,8 @@
-// STORE · 唯一持久化出口、v4 清理与惰性结算
+// STORE · 唯一持久化出口、v5 清理与惰性结算
 // 由 legacy/index.legacy.html 的 S3 段平移而来
 import { CONFIG } from '@/domain/config'
 import { UTIL } from '@/domain/util'
-import type { Advice, Day, DB, Entry, GraphEdge } from '@/domain/types'
+import type { Advice, Day, DB, Entry, GraphNode, GraphRole, GraphMark } from '@/domain/types'
 
 
 export const STORE = {
@@ -30,8 +30,8 @@ export const STORE = {
           dismissed: [],
           modelKey: ''
         },
-        graph: { edges: [] },
-        meta: { nextEntryId: 1 }
+        graph: { nodes: [] },
+        meta: { nextEntryId: 1, nextGraphId: 1 }
       };
     },
     isObject: function (value: unknown): value is Record<string, unknown> {
@@ -78,7 +78,6 @@ export const STORE = {
         if (!UTIL.isDayKey(key)) return;
         var rawDay: Record<string, unknown> = STORE.isObject(rawDays[key]) ? rawDays[key] : {};
         var day = STORE.emptyDay(key);
-        var hasMain = false;
         var rawEntries: unknown[] = Array.isArray(rawDay.entries) ? rawDay.entries : [];
 
         var entries: Entry[] = [];
@@ -91,14 +90,11 @@ export const STORE = {
             ? rawEntry.id
             : freshEntryId();
           emittedEntryIds[id] = true;
-          var main = rawEntry.main === true && !hasMain;
-          if (main) hasMain = true;
           var sourceName = rawEntry.source === 'advice' ? 'advice' : 'manual';
 
           entries.push({
             id: id,
             text: text,
-            main: main,
             at: typeof rawEntry.at === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(rawEntry.at) ? rawEntry.at : '',
             source: sourceName,
             adviceId: sourceName === 'advice' && typeof rawEntry.adviceId === 'string' ? rawEntry.adviceId : ''
@@ -164,6 +160,7 @@ export const STORE = {
             reason: typeof rawAdvice.reason === 'string' ? rawAdvice.reason : '',
             basis: basis,
             anchor: typeof rawAdvice.anchor === 'string' && rawAdvice.anchor ? rawAdvice.anchor : 'fallback',
+            tdsMarkNode: typeof rawAdvice.tdsMarkNode === 'string' ? rawAdvice.tdsMarkNode : '',
             state: state,
             remindDate: remindDate,
             expireAt: typeof rawAdvice.expireAt === 'string' && rawAdvice.expireAt
@@ -208,29 +205,63 @@ export const STORE = {
       clean.settings.modelKey = typeof settings.modelKey === 'string' ? settings.modelKey : '';
 
       var rawGraph: Record<string, unknown> = STORE.isObject(source.graph) ? source.graph : {};
-      var rawEdges: unknown[] = Array.isArray(rawGraph.edges) ? rawGraph.edges : [];
-      var edges: GraphEdge[] = [];
-      rawEdges.forEach(function (rawEdge: unknown, index: number) {
-        if (!STORE.isObject(rawEdge)) return;
-        var kind = rawEdge.kind;
-        if (kind !== 'cause' && kind !== 'expand') return;
-        var from = rawEdge.from;
-        var to = rawEdge.to;
-        if (typeof from !== 'string' || !from) return;
-        if (typeof to !== 'string' || !to) return;
-        if (from === to) return;
-        edges.push({
-          id: typeof rawEdge.id === 'string' && rawEdge.id ? rawEdge.id : 'g-fix-' + (index + 1),
-          from: from,
-          to: to,
-          kind: kind,
-          locked: rawEdge.locked === false ? false : true,
-          createdAt: typeof rawEdge.createdAt === 'string' ? rawEdge.createdAt : ''
+      var rawNodes: unknown[] = Array.isArray(rawGraph.nodes) ? rawGraph.nodes : [];
+      var existingIds: Record<string, boolean> = {};
+      var nodes: GraphNode[] = [];
+      var maxGraphId = 0;
+      rawNodes.forEach(function (raw: unknown, index: number) {
+        if (!STORE.isObject(raw)) return;
+        var id = typeof raw.id === 'string' && raw.id ? raw.id : '';
+        if (!id || existingIds[id]) { id = 'gn-' + (index + 1); }
+        existingIds[id] = true;
+        var numMatch = /^\D+(\d+)$/.exec(id);
+        if (numMatch) maxGraphId = Math.max(maxGraphId, Number(numMatch[1]));
+
+        var parentId = typeof raw.parentId === 'string' ? raw.parentId : '';
+        if (parentId && !existingIds[parentId]) {
+          // 引用了不存在的 parentId：根节点处理（安全降级）
+          parentId = '';
+        }
+
+        var text = UTIL.truncate(raw.text, 40);
+        if (!text) return;
+
+        var role: GraphRole = (raw.role === 'D' || raw.role === 'L') ? raw.role : 'S';
+        if (parentId && role !== 'L') {
+          // 有 parentId 的非 L 节点保持原样即可；L 必须指向 D
+          // 校验留到 actions 层创建时处理，这里信任已有数据
+        }
+        var markRaw = typeof raw.mark === 'string' ? raw.mark : '';
+        var mark: GraphMark = (markRaw === 'key' || markRaw === 'unmastered' || markRaw === 'mastered') ? markRaw : '';
+        if (role !== 'D') mark = ''; // mark 只在 D 上
+
+        var collapsed = raw.collapsed === true;
+
+        nodes.push({
+          id: id,
+          parentId: parentId,
+          text: text,
+          role: role,
+          mark: mark,
+          collapsed: collapsed,
+          createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : ''
         });
       });
-      clean.graph.edges = edges;
 
+      // 二次校验：parentId 必须指向列表中存在的节点
+      var validIds: Record<string, boolean> = {};
+      nodes.forEach(function (n) { validIds[n.id] = true; });
+      nodes.forEach(function (n) {
+        if (n.parentId && !validIds[n.parentId]) n.parentId = '';
+      });
+      clean.graph.nodes = nodes;
+
+      var rawMeta = STORE.isObject(source.meta) ? source.meta : {};
+      var rawNextGraphId = typeof rawMeta.nextGraphId === 'number' && Number.isSafeInteger(rawMeta.nextGraphId) && rawMeta.nextGraphId > 0
+        ? rawMeta.nextGraphId
+        : maxGraphId + 1;
       clean.meta.nextEntryId = Math.max(nextEntryNumber, maxEntryId + 1);
+      clean.meta.nextGraphId = Math.max(rawNextGraphId, maxGraphId + 1);
       return clean;
     },
     writeKey: function (key: string, value: string): boolean {

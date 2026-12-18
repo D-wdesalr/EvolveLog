@@ -11,7 +11,7 @@
           <button class="nav__item is-active" type="button" data-page="today" aria-current="page">今天</button>
           <button class="nav__item" type="button" data-page="stream">日志流</button>
           <button class="nav__item" type="button" data-page="weekly">周回顾</button>
-          <button class="nav__item" type="button" data-page="td">TD 图</button>
+          <button class="nav__item" type="button" data-page="graph">TDS 图</button>
           <button class="nav__item" type="button" data-page="settings">设置</button>
         </nav>
 

@@ -7,11 +7,41 @@ import { STORE } from '@/storage/db'
 import { STATE, pushNotice } from '@/stores/state'
 import { ACTIONS } from '@/stores/actions'
 import { LLM } from '@/advice/llm'
-import { GRAPH } from '@/advice/derive'
+import { DERIVE, GRAPH } from '@/advice/derive'
 import { RENDER } from '@/ui/render'
 import { goPage, type PageName } from '@/router'
+import type { GraphMark, GraphRole } from '@/domain/types'
 
 // A5/R2 · 路由收敛：goPage 是唯一跳转入口，init 不再持有 navigate 回调
+
+var graphToastTimer: number | null = null;
+
+function showGraphToast(text: string): void {
+  var box = el('graphToast');
+  if (!box) return;
+  box.textContent = text;
+  box.classList.add('is-show');
+  if (graphToastTimer !== null) window.clearTimeout(graphToastTimer);
+  graphToastTimer = window.setTimeout(function () {
+    var current = el('graphToast');
+    if (current) current.classList.remove('is-show');
+  }, 2400);
+}
+
+function commitGraphPending(): void {
+  var current = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+  var input = el<HTMLInputElement>('tdsEditInput');
+  if (!current || !input) return;
+  var value = String(input.value || '').trim();
+  if (value && value !== current.text) ACTIONS.graphRenameNode(current.id, value);
+}
+
+function focusGraphInput(): void {
+  var input = el<HTMLInputElement>('tdsEditInput');
+  if (!input) return;
+  input.focus();
+  try { input.select(); } catch (error) { /* 忽略选中失败 */ }
+}
 
 
 export const INIT = {
@@ -32,29 +62,14 @@ export const INIT = {
       RENDER.onboarding();
       RENDER.renderNotices();
       if (STATE.ui.page === 'stream') RENDER.stream();
-      else if (STATE.ui.page === 'weekly') RENDER.weekly();
-      else if (STATE.ui.page === 'settings') RENDER.settings();
-      else if (STATE.ui.page === 'td') INIT.paintTD();
-      if (scrollX || scrollY) window.scrollTo(scrollX, scrollY);
-    },
-    // 渲染层只读 STATE：tds 返回派生出的 view，写回会话状态与下一帧画线都在这里
-    paintTD: function (): void {
-      var view = RENDER.tds();
-      if (!view) return;
-      STATE.ui.tdsEdges = view.edges;
-      if (view.centerReset) {
-        // 写回前先记下原中心：只有原本有中心却被重置时，才提示「先回到今天」
-        var wasCenter = STATE.ui.center;
-        STATE.ui.center = view.center ? view.center.id : '';
-        STATE.ui.centerTrail = [];
-        if (wasCenter) {
-          pushNotice('那张卡片已经不在当前范围里了，先回到今天');
-          RENDER.renderNotices();
-        }
-      } else if (!STATE.ui.center && view.center) {
-        STATE.ui.center = view.center.id;
+      else if (STATE.ui.page === 'weekly') {
+        // 渲染层只读：夹紧后的周偏移在这里写回会话状态
+        var weekly = RENDER.weekly();
+        if (weekly) STATE.ui.weeklyOffset = weekly.offset;
       }
-      window.requestAnimationFrame(RENDER.tdsLines);
+      else if (STATE.ui.page === 'settings') RENDER.settings();
+      else if (STATE.ui.page === 'graph') RENDER.graph();
+      if (scrollX || scrollY) window.scrollTo(scrollX, scrollY);
     },
     // F6 · silent 只切可见性、不重绘：启动时由 INIT.all 统一渲染一次
     setPage: function (page, silent?: boolean) {
@@ -74,9 +89,12 @@ export const INIT = {
       if (silent === true) return;
       if (page === 'today') RENDER.today();
       if (page === 'stream') RENDER.stream();
-      if (page === 'weekly') RENDER.weekly();
+      if (page === 'weekly') {
+        var weekly = RENDER.weekly();
+        if (weekly) STATE.ui.weeklyOffset = weekly.offset;
+      }
       if (page === 'settings') RENDER.settings();
-      if (page === 'td') INIT.paintTD();
+      if (page === 'graph') RENDER.graph();
       if (page === 'today') {
         window.requestAnimationFrame(function () {
           var input = el('entryInput');
@@ -113,8 +131,7 @@ export const INIT = {
         return;
       }
       var text = chars.slice(0, CONFIG.MAX_ENTRY).join('');
-      ACTIONS.record(text, { main: STATE.ui.composerMain });
-      STATE.ui.composerMain = false;
+      ACTIONS.record(text, {});
       STATE.ui.draft = '';
       input.value = '';
       INIT.all();
@@ -140,16 +157,16 @@ export const INIT = {
     },
     resetDataViews: function () {
       STATE.ui.draft = '';
-      STATE.ui.composerMain = false;
+      STATE.ui.weeklyOffset = 0;
       STATE.ui.expandedDates = [];
       STATE.ui.deleteConfirm = '';
       STATE.ui.modal = '';
       STATE.ui.skipOpen = '';
       STATE.ui.basisOpen = [];
-      STATE.ui.center = '';
-      STATE.ui.centerTrail = [];
-      STATE.ui.tdsEdges = [];
-      STATE.ui.tdsUndo = null;
+      STATE.ui.graphSelectedId = '';
+      STATE.ui.graphEditing = '';
+      STATE.ui.graphConfirm = null;
+      STATE.ui.graphDelAsk = false;
       var input = el<HTMLInputElement>('entryInput');
       if (input) input.value = '';
     },
@@ -207,7 +224,6 @@ export const INIT = {
             RENDER.seal();
             RENDER.modal();
             RENDER.adviceEntry();
-            INIT.paintTD();
             return;
           }
           RENDER.seal();
@@ -498,13 +514,6 @@ export const INIT = {
         if (!target || !page.contains(target)) return;
         var action = target.getAttribute('data-action');
 
-        if (action === 'entry-main') {
-          ACTIONS.setMain(target.getAttribute('data-id'));
-          RENDER.entries();
-          RENDER.head();
-          RENDER.inputMeta();
-          return;
-        }
         if (action === 'score') {
           ACTIONS.setScore(Number(target.getAttribute('data-score')));
           RENDER.score();
@@ -555,6 +564,10 @@ export const INIT = {
           INIT.openAdviceModal();
           return;
         }
+        if (action === 'recent-goto') {
+          goPage('stream');
+          return;
+        }
         if (action === 'reminder-done') {
           ACTIONS.completeAdvice(target.getAttribute('data-id'));
           INIT.all();
@@ -587,11 +600,6 @@ export const INIT = {
       el('saveButton').addEventListener('click', function () {
         INIT.submitEntry();
       });
-      el('mainToggle').addEventListener('click', function () {
-        STATE.ui.composerMain = !STATE.ui.composerMain;
-        RENDER.inputMeta();
-        input.focus();
-      });
     },
     bindStream: function () {
       var page = document.querySelector('.page[data-page="stream"]');
@@ -604,6 +612,15 @@ export const INIT = {
           var filter = target.getAttribute('data-filter');
           if (['all', 'low', 'blank'].indexOf(filter) === -1) return;
           STATE.ui.streamFilter = filter;
+          RENDER.stream();
+          return;
+        }
+        if (action === 'stream-mode') {
+          var mode = target.getAttribute('data-mode');
+          if (mode === 'collapse') STATE.ui.expandedDates = [];
+          else if (mode === 'expand') {
+            STATE.ui.expandedDates = DERIVE.streamDays(STATE.db, UTIL.today(), STATE.ui.streamFilter).slice();
+          }
           RENDER.stream();
           return;
         }
@@ -643,249 +660,211 @@ export const INIT = {
       page.addEventListener('click', function (event) {
         var target = (event.target as HTMLElement).closest('[data-action]');
         if (!target || !page.contains(target)) return;
-        if (target.getAttribute('data-action') !== 'weekly-will') return;
-        var result = ACTIONS.setWeeklyWill(Number(target.getAttribute('data-will')));
-        if (result && result.ok) RENDER.weekly();
+        var action = target.getAttribute('data-action');
+
+        if (action === 'weekly-prev' || action === 'weekly-next') {
+          var step = action === 'weekly-prev' ? -1 : 1;
+          STATE.ui.weeklyOffset = DERIVE.clampWeeklyOffset(
+            STATE.db, UTIL.today(), STATE.ui.weeklyOffset + step
+          );
+          RENDER.weekly();
+          return;
+        }
+        if (action === 'weekly-reset') {
+          STATE.ui.weeklyOffset = 0;
+          RENDER.weekly();
+          return;
+        }
+        if (action === 'weekly-will') {
+          var result = ACTIONS.setWeeklyWill(
+            Number(target.getAttribute('data-will')),
+            target.getAttribute('data-week')
+          );
+          if (result && result.ok) RENDER.weekly();
+        }
       });
     },
-    tdsFocus: function (id) {
-      if (typeof id !== 'string' || !id) return;
-      var view = GRAPH.view(STATE.db, STATE.ui, UTIL.today());
-      if (!view.nodeById[id]) return;
-      var current = view.center ? view.center.id : STATE.ui.center;
-      if (current && current !== id) {
-        STATE.ui.centerTrail.push(current);
-        while (STATE.ui.centerTrail.length > CONFIG.TDS_LEFT_DEPTH) STATE.ui.centerTrail.shift();
+    // ============ Graph 页面事件绑定 ============
+    bindGraph: function () {
+      var page = document.querySelector('.page[data-page="graph"]');
+      if (!page) return;
+
+      function renameSelected(): void {
+        var node = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+        var input = el<HTMLInputElement>('tdsEditInput');
+        if (!node || !input) return;
+        var text = String(input.value || '').trim();
+        if (!text) { showGraphToast('名字不能为空'); input.focus(); return; }
+        if (UTIL.charCount(text) > 40) { showGraphToast('名字最多 40 字'); return; }
+        var result = ACTIONS.graphRenameNode(node.id, text);
+        if (!result.ok) {
+          if (result.reason === 'same') showGraphToast('名字没变');
+          else if (result.reason === 'long') showGraphToast('名字最多 40 字');
+          else showGraphToast('没能保存名字');
+          return;
+        }
+        RENDER.graph();
+        showGraphToast('改好了');
       }
-      STATE.ui.center = id;
-      INIT.paintTD();
-    },
-    tdsBack: function () {
-      if (!STATE.ui.centerTrail.length) return;
-      var target = STATE.ui.centerTrail.pop();
-      STATE.ui.center = target;
-      INIT.paintTD();
-    },
-    tdsCrumbTo: function (index) {
-      var trail = STATE.ui.centerTrail;
-      if (!(index >= 0 && index < trail.length)) return;
-      var target = trail[index];
-      STATE.ui.centerTrail = trail.slice(0, index);
-      STATE.ui.center = target;
-      INIT.paintTD();
-    },
-    tdsOpenDay: function (key) {
-      if (!UTIL.isDayKey(key)) return;
-      STATE.ui.streamFilter = 'all';
-      STATE.ui.expandedDates = [key];
-      // R2 · router.push 异步，渲染在 afterEach；滚动必须等导航完成后再下一帧
-      goPage('stream').then(function () {
-        window.requestAnimationFrame(function () {
-          var row = document.querySelector('#streamList .stream-day__row[data-date="' + key + '"]');
-          if (row) row.scrollIntoView({ block: 'center' });
-        });
-      });
-    },
-    tdsOpenEntry: function (entryId) {
-      var key = GRAPH.entryDayKey(STATE.db, entryId);
-      if (!key) return;
-      INIT.tdsOpenDay(key);
-    },
-    armUndo: function (edgeId) {
-      window.setTimeout(function () {
-        if (!STATE.ui.tdsUndo || STATE.ui.tdsUndo.id !== edgeId) return;
-        STATE.ui.tdsUndo = null;
-        INIT.paintTD();
-      }, CONFIG.TDS_UNDO_MS + 60);
-    },
-    // 建边的统一入口：from 是投放目标，to 是被拖/被焦点卡，kind 为 cause|expand。
-    // 拖拽与键盘共用这一套，失败文案与 T2 完全一致，不另造一套。
-    // 返回 true 表示成功建边（已写入撤销条并重绘）。
-    tdsApplyLink: function (from, to, kind) {
-      if (from === to) {
-        pushNotice('不能把这张卡片连到它自己');
-        RENDER.renderNotices();
-        return false;
+
+      function selectNode(id: string): void {
+        if (id === STATE.ui.graphSelectedId) return;
+        commitGraphPending();
+        STATE.ui.graphSelectedId = id || '';
+        STATE.ui.graphDelAsk = false;
+        RENDER.graph();
       }
-      var result = ACTIONS.link(from, to, kind);
-      if (result && result.ok) {
-        STATE.ui.tdsUndo = { id: result.edge.id, expires: Date.now() + CONFIG.TDS_UNDO_MS };
-        INIT.paintTD();
-        INIT.armUndo(result.edge.id);
-        return true;
-      }
-      if (result && result.reason === 'occupied') {
-        pushNotice('这一侧已经有一条手动的线了，先撤掉那条再连');
-      } else if (result && result.reason === 'node') {
-        pushNotice('这条线接不上，换个位置试试');
-      } else if (result && result.reason === 'persist') {
-        pushNotice(CONFIG.SAVE_FAIL_NOTICE);
-        INIT.paintTD();
-      } else {
-        return false;
-      }
-      RENDER.renderNotices();
-      return false;
-    },
-    bindTD: function () {
-      var page = document.querySelector('.page[data-page="td"]');
 
       page.addEventListener('click', function (event) {
-        if (STATE.ui.dragClickGuard) {
-          STATE.ui.dragClickGuard = false;
-          return;
-        }
         var target = (event.target as HTMLElement).closest('[data-action]');
-        if (target && page.contains(target)) {
-          var action = target.getAttribute('data-action');
-          if (action === 'tds-focus') {
-            INIT.tdsFocus(target.getAttribute('data-id'));
+        if (!target || !page.contains(target)) return;
+        var action = target.getAttribute('data-action');
+
+        if (action === 'graph-select') {
+          selectNode(target.getAttribute('data-id') || '');
+          return;
+        }
+        if (action === 'graph-add-root') {
+          commitGraphPending();
+          var rootResult = ACTIONS.graphAddNode('', 'S', '新的一格');
+          if (!rootResult.ok || !rootResult.node) { showGraphToast('没能创建这个节点'); return; }
+          STATE.ui.graphSelectedId = rootResult.node.id;
+          STATE.ui.graphDelAsk = false;
+          RENDER.graph();
+          focusGraphInput();
+          showGraphToast('新加了一格 ' + rootResult.node.role + ' · 给它起个名字');
+          return;
+        }
+        if (action === 'graph-add-child') {
+          var parentNode = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+          if (!parentNode) return;
+          if (parentNode.role === 'L') { showGraphToast('细项 L 下面不能再挂节点'); return; }
+          commitGraphPending();
+          var childRole: GraphRole = parentNode.role === 'D' ? 'L' : 'S';
+          var childResult = ACTIONS.graphAddNode(parentNode.id, childRole, '新的一格');
+          if (!childResult.ok || !childResult.node) {
+            showGraphToast(childResult.reason === 'parent-l' ? '细项 L 下面不能再挂节点' : '没能创建这个节点');
             return;
           }
-          if (action === 'tds-crumb') {
-            INIT.tdsCrumbTo(Number(target.getAttribute('data-index')));
+          STATE.ui.graphSelectedId = childResult.node.id;
+          STATE.ui.graphDelAsk = false;
+          RENDER.graph();
+          focusGraphInput();
+          showGraphToast('新加了一格 ' + childResult.node.role + ' · 给它起个名字');
+          return;
+        }
+        if (action === 'graph-rename') {
+          renameSelected();
+          return;
+        }
+        if (action === 'graph-role') {
+          var roleNode = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+          if (!roleNode) return;
+          commitGraphPending();
+          var role = target.getAttribute('data-role') as GraphRole;
+          var roleResult = ACTIONS.graphSetRole(roleNode.id, role);
+          if (!roleResult.ok) {
+            var roleMessages: Record<string, string> = {
+              'parent-not-d': 'L 只挂在 D 下面',
+              'has-kids': role === 'L' ? '它下面还挂着节点，不能改成 L' : '它下面还挂着子节点，先处理子节点再改成 D',
+              'has-l': '它下面挂着细项 L，不能直接改成 S'
+            };
+            showGraphToast(roleMessages[roleResult.reason || ''] || '改不了这个角色');
             return;
           }
-          if (action === 'tds-back') {
-            INIT.tdsBack();
-            return;
-          }
-          if (action === 'tds-complete') {
-            var entry = ACTIONS.completeAdvice(target.getAttribute('data-id'));
-            if (entry) INIT.all();
-            return;
-          }
-          if (action === 'tds-open-day') {
-            INIT.tdsOpenDay(target.getAttribute('data-date'));
-            return;
-          }
-          if (action === 'tds-open-entry') {
-            INIT.tdsOpenEntry(target.getAttribute('data-entry'));
-            return;
-          }
-          if (action === 'tds-undo') {
-            var undo = STATE.ui.tdsUndo;
-            if (undo && Date.now() < undo.expires) ACTIONS.unlink(undo.id);
-            STATE.ui.tdsUndo = null;
-            INIT.paintTD();
-            return;
+          var roleNames: Record<string, string> = { S: 'S 来源', D: 'D 待办', L: 'L 细项' };
+          RENDER.graph();
+          showGraphToast('「' + GRAPH.short(roleNode.text, 8) + '」改为 ' + roleNames[role]);
+          return;
+        }
+        if (action === 'graph-mark') {
+          var markNode = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+          if (!markNode) return;
+          commitGraphPending();
+          var markResult = ACTIONS.graphSetMark(markNode.id, target.getAttribute('data-mark') as GraphMark);
+          if (!markResult.ok || !markResult.node) return;
+          RENDER.graph();
+          var markNames: Record<string, string> = { key: '重点', unmastered: '未掌握', mastered: '已掌握' };
+          if (markResult.next === 'mastered') {
+            showGraphToast('「' + GRAPH.short(markResult.node.text, 8) + '」已掌握 · 下面的细项 L 一并视为结束');
+          } else if (markResult.next) {
+            showGraphToast('「' + GRAPH.short(markResult.node.text, 8) + '」标为' + markNames[markResult.next]);
+          } else {
+            showGraphToast('清掉了「' + GRAPH.short(markResult.node.text, 8) + '」的标注');
           }
           return;
         }
-        var card = (event.target as HTMLElement).closest('[data-node]');
-        if (card && page.contains(card)) INIT.tdsFocus(card.getAttribute('data-node'));
-      });
-
-      page.addEventListener('pointerdown', function (event) {
-        if (typeof (event as PointerEvent).button === 'number' && (event as PointerEvent).button !== 0) return;
-        var source = (event.target as HTMLElement).closest('[data-drag]');
-        if (!source) return;
-        var actionEl = (event.target as HTMLElement).closest('[data-action]');
-        if (actionEl && actionEl !== source) return;
-        STATE.ui.tdsDrag = {
-          id: source.getAttribute('data-drag'),
-          startX: (event as PointerEvent).clientX,
-          startY: (event as PointerEvent).clientY,
-          active: false
-        };
-      });
-
-      document.addEventListener('pointermove', function (event) {
-        var drag = STATE.ui.tdsDrag;
-        if (!drag) return;
-        if (!drag.active) {
-          var dx = (event as PointerEvent).clientX - drag.startX;
-          var dy = (event as PointerEvent).clientY - drag.startY;
-          if (Math.sqrt(dx * dx + dy * dy) < CONFIG.TDS_DRAG_THRESHOLD) return;
-          drag.active = true;
-          document.body.classList.add('tds-dragging');
-          RENDER.tdsGhost(drag.id);
-        }
-        if (event.cancelable) event.preventDefault();
-        RENDER.tdsGhostMove((event as PointerEvent).clientX, (event as PointerEvent).clientY);
-        RENDER.tdsHover((event as PointerEvent).clientX, (event as PointerEvent).clientY);
-      });
-
-      document.addEventListener('pointerup', function (event) {
-        var drag = STATE.ui.tdsDrag;
-        if (!drag) return;
-        STATE.ui.tdsDrag = null;
-        if (!drag.active) return;
-        var target = RENDER.tdsDropAt((event as PointerEvent).clientX, (event as PointerEvent).clientY);
-        document.body.classList.remove('tds-dragging');
-        RENDER.tdsGhostRemove();
-        RENDER.tdsClearHover();
-        STATE.ui.dragClickGuard = true;
-        window.setTimeout(function () { STATE.ui.dragClickGuard = false; }, 400);
-        if (!target) {
-          // 这一侧本来就不接受投放，但如果松手时还在自己身上，仍要说清原因
-          var overEl = document.elementFromPoint((event as PointerEvent).clientX, (event as PointerEvent).clientY);
-          var sourceEl = overEl && (overEl as HTMLElement).closest
-            ? (overEl as HTMLElement).closest('[data-drag]')
-            : null;
-          if (sourceEl && sourceEl.getAttribute('data-drag') === drag.id) {
-            pushNotice('不能把这张卡片连到它自己');
-            RENDER.renderNotices();
-          }
+        if (action === 'graph-collapse') {
+          commitGraphPending();
+          var foldId = target.getAttribute('data-id') || STATE.ui.graphSelectedId;
+          ACTIONS.graphToggleCollapse(foldId);
+          RENDER.graph();
           return;
         }
-        INIT.tdsApplyLink(target.node, drag.id, target.kind);
+        if (action === 'graph-up' || action === 'graph-down') {
+          var moveNode = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+          if (!moveNode) return;
+          commitGraphPending();
+          var moveResult = ACTIONS.graphMoveNode(moveNode.id, action === 'graph-up' ? -1 : 1);
+          if (!moveResult.ok) {
+            if (moveResult.reason === 'first') showGraphToast('已经是第一个了');
+            else if (moveResult.reason === 'last') showGraphToast('已经是最后一个了');
+            return;
+          }
+          RENDER.graph();
+          return;
+        }
+        if (action === 'graph-delete') {
+          STATE.ui.graphDelAsk = true;
+          RENDER.graph();
+          return;
+        }
+        if (action === 'graph-del-no') {
+          STATE.ui.graphDelAsk = false;
+          RENDER.graph();
+          return;
+        }
+        if (action === 'graph-del-yes') {
+          var delNode = STATE.ui.graphSelectedId ? ACTIONS.graphFindNode(STATE.ui.graphSelectedId) : null;
+          if (!delNode) return;
+          var parentId = delNode.parentId || '';
+          var delText = delNode.text;
+          var deleteResult = ACTIONS.graphDeleteNode(delNode.id);
+          if (!deleteResult.ok) { showGraphToast('没能删除这一格'); return; }
+          var parentAfter = parentId ? ACTIONS.graphFindNode(parentId) : null;
+          STATE.ui.graphSelectedId = parentAfter ? parentAfter.id : '';
+          STATE.ui.graphDelAsk = false;
+          RENDER.graph();
+          var removed = deleteResult.removed || 1;
+          showGraphToast('删掉了「' + GRAPH.short(delText, 8) + '」' + (removed > 1 ? '和它下面的 ' + (removed - 1) + ' 格' : ''));
+          return;
+        }
       });
 
-      document.addEventListener('pointercancel', function () {
-        if (!STATE.ui.tdsDrag) return;
-        STATE.ui.tdsDrag = null;
-        document.body.classList.remove('tds-dragging');
-        RENDER.tdsGhostRemove();
-        RENDER.tdsClearHover();
-      });
-
-      window.addEventListener('blur', function () {
-        if (!STATE.ui.tdsDrag) return;
-        STATE.ui.tdsDrag = null;
-        document.body.classList.remove('tds-dragging');
-        RENDER.tdsGhostRemove();
-        RENDER.tdsClearHover();
-      });
-
-      // TD 页级键盘：非中心卡片已有 tabindex=0，这里补全「切中心 / 建边」。
-      // 只在 TD 页且无弹层打开时生效；弹层的 Esc/Tab 由各自绑定与焦点陷阱接管。
       page.addEventListener('keydown', function (event: KeyboardEvent) {
-        if (STATE.ui.page !== 'td') return;
-        if (STATE.ui.modal || STATE.ui.settingsModal || STATE.ui.themeOpen) return;
-        var active = document.activeElement;
-        if (!active || !(active as HTMLElement).getAttribute) return;
-        // 只认焦点落在卡片本体（[data-node]）上：卡内按钮（回看那天 / 已完成）
-        // 仍走自己的点击，不被这里的 Enter/Space 抢走
-        var card = (active as HTMLElement).getAttribute('data-node')
-          ? (active as HTMLElement)
-          : null;
-        if (!card || !page.contains(card)) return;
-        var focusedId = card.getAttribute('data-node');
-        if (event.key === 'Enter' || event.key === ' ') {
+        var target = event.target as HTMLElement;
+        if (target && target.id === 'tdsEditInput' && event.key === 'Enter') {
           event.preventDefault();
-          INIT.tdsFocus(focusedId);
+          renameSelected();
           return;
         }
-        if (event.key === '[' || event.key === ']') {
+        if ((event.key === 'Enter' || event.key === ' ') && target && target.getAttribute('data-action') === 'graph-select') {
           event.preventDefault();
-          var kind = event.key === '[' ? 'cause' : 'expand';
-          var centerId = STATE.ui.center;
-          if (!centerId) {
-            pushNotice('这条线接不上，换个位置试试');
-            RENDER.renderNotices();
+          selectNode(target.getAttribute('data-id') || '');
+          return;
+        }
+        if (STATE.ui.page !== 'graph') return;
+        if (STATE.ui.modal || STATE.ui.settingsModal || STATE.ui.themeOpen) return;
+        if (event.key === 'Escape') {
+          if (STATE.ui.graphDelAsk) {
+            STATE.ui.graphDelAsk = false;
+            RENDER.graph();
             return;
           }
-          // ACTIONS.link 只校验 kind / 节点存在 / occupied，不知道左列不收 expand、
-          // 右列不收 cause；这里先用中心卡的 data-drop-sides 校验方向是否允许
-          var centerEl = page.querySelector('[data-node="' + centerId + '"]');
-          var allowed = String(centerEl && centerEl.getAttribute('data-drop-sides') || '').split(' ');
-          if (allowed.indexOf(kind) === -1) {
-            pushNotice('这条线接不上，换个位置试试');
-            RENDER.renderNotices();
-            return;
+          if (STATE.ui.graphSelectedId) {
+            STATE.ui.graphSelectedId = '';
+            RENDER.graph();
           }
-          INIT.tdsApplyLink(centerId, focusedId, kind);
         }
       });
     },
@@ -928,12 +907,12 @@ export const INIT = {
       INIT.bindToday();
       INIT.bindStream();
       INIT.bindWeekly();
-      INIT.bindTD();
+      INIT.bindGraph();
       INIT.bindTheme();
       INIT.bindSettings();
       INIT.bindModal();
       window.addEventListener('resize', function () {
-        if (STATE.ui.page === 'td') window.requestAnimationFrame(RENDER.tdsLines);
+        if (STATE.ui.page === 'graph') window.requestAnimationFrame(RENDER.graphLines);
       });
     },
     // F4 · 跨零点：标签页重新可见与定时器都检查一次，日期变了就重新结算并按当前页重绘

@@ -4,7 +4,6 @@ export interface Entry {
   text: string
   at?: string
   createdAt?: string
-  main?: boolean
   source?: string
   adviceId?: string
 }
@@ -19,6 +18,8 @@ export interface Advice {
   reason: string
   basis: string[]
   anchor?: string
+  /** 「tds-maybe」建议被接受时，要自动记为已掌握的 D 节点 id */
+  tdsMarkNode?: string
   state: string
   remindDate: string
   skipReason?: string
@@ -51,13 +52,28 @@ export interface Settings {
   modelKey: string
 }
 
-export interface GraphEdge {
-  id?: string
-  from: string
-  to: string
-  kind?: string
-  locked?: boolean
+/** TDS 图用户自建节点 */
+export type GraphRole = 'S' | 'D' | 'L'
+/** D 节点标记状态 */
+export type GraphMark = '' | 'key' | 'unmastered' | 'mastered'
+
+export interface GraphNode {
+  id: string
+  parentId: string
+  text: string
+  role: GraphRole
+  mark: GraphMark
+  collapsed: boolean
   createdAt?: string
+}
+
+/** 10.5 TDS 推进建议的参照信号（只读派生） */
+export interface TdsSignals {
+  maybe: { node: GraphNode; next: GraphNode | null; parent: GraphNode | null; nextLs: GraphNode[]; term: string } | null
+  next: { from: GraphNode; to: GraphNode; parent: GraphNode | null; toLs: GraphNode[] } | null
+  unmastered: { node: GraphNode; ls: GraphNode[] } | null
+  key: { node: GraphNode; ls: GraphNode[] } | null
+  climb: { done: GraphNode; area: GraphNode; target: GraphNode } | null
 }
 
 /** ENGINE.signals 的输出：只读派生信号，喂给规则卡 */
@@ -74,6 +90,7 @@ export interface Signal {
   inputOnly: boolean
   recentDates: string[]
   recentAdviceTexts: string[]
+  tds?: TdsSignals
 }
 
 /** 规则卡定义：字段可以是常量或按信号求值 */
@@ -82,6 +99,7 @@ export interface CardDef {
   kind: string
   priority?: number
   usePoint?: boolean
+  nodeId?: (sig: Signal) => string
   when?: (sig: Signal) => boolean
   text: (sig: Signal) => string
   action: (sig: Signal) => string
@@ -91,54 +109,11 @@ export interface CardDef {
   basis?: (sig: Signal) => string[]
 }
 
-/** TD 图节点：只能由 db 派生，没有外部构造函数 */
-export interface GraphNode {
-  id: string
-  origin: string
-  text: string
-  sub: string
-  solid: boolean
-  dayKey: string
-  entryId: string
-  adviceId: string
-  state: string
-  main: boolean
-}
-
-/** TD 图里画出的线（含自动派生与手工锁定两种） */
-export interface GraphEdgeView {
-  from: string
-  to: string
-  kind: string
-  locked: boolean
-}
-
-/** GRAPH.view 只读的两个会话状态字段 */
-export interface GraphCenterState {
-  center: string
-  centerTrail: string[]
-}
-
-export interface GraphView {
-  center: GraphNode | null
-  nodes: GraphNode[]
-  edges: GraphEdgeView[]
-  band: GraphNode[]
-  left: GraphNode[]
-  right: GraphNode[]
-  adviceSlots: GraphNode[]
-  hints: { leftEmpty: boolean; rightStuck: boolean; sourceEnd: boolean; both: boolean }
-  nodeById: Record<string, GraphNode>
-  rightEndId: string
-  centerReset: boolean
-  trail: string[]
-}
-
 export interface DB {
   version: number
   days: Record<string, Day>
   weeklies: Record<string, Weekly>
   settings: Settings
-  graph: { edges: GraphEdge[] }
-  meta: { nextEntryId: number }
+  graph: { nodes: GraphNode[] }
+  meta: { nextEntryId: number; nextGraphId: number }
 }

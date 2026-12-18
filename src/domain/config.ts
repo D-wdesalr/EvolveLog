@@ -7,7 +7,7 @@ export const CONFIG = {
     STORAGE_KEY: 'evolve-log',
     BROKEN_KEY: 'evolve-log.broken',
     PRE_CLEAN_KEY: 'evolve-log.pre-clean',
-    VERSION: 4,
+    VERSION: 5,
     THEMES: [
       { id: 'warm', name: '暖阳' },
       { id: 'cream', name: '奶油' },
@@ -16,7 +16,7 @@ export const CONFIG = {
       { id: 'dusk', name: '暮山' },
       { id: 'night', name: '夜灯' }
     ],
-    PAGES: ['today', 'stream', 'weekly', 'td', 'settings'] as const,
+    PAGES: ['today', 'stream', 'weekly', 'graph', 'settings'] as const,
     CAUSES: ['方向偏了', '难度卡住', '状态不佳', '在探索'],
     BLANK_REASONS: ['太累', '没时间', '忘了', '不想学'],
     SKIP_REASONS: ['太难', '不相关', '没时间', '不想被安排'],
@@ -29,13 +29,7 @@ export const CONFIG = {
     WILL_NAMES: ['不想', '一般', '想'],
     STOP_WORDS: ['今天', '一下', '没有', '有些', '还是', '然后', '感觉', '有点', '一个', '东西', '时候'],
     OUTPUT_WORDS: ['讲', '写', '发', '复述', '解释'],
-    ACTION_WORDS: ['只做', '做完', '写', '背', '讲', '拆', '跑', '改', '看', '画', '复述'],
-    TDS_LEFT_DEPTH: 3,
-    TDS_RIGHT_DEPTH: 4,
-    TDS_ADVICE_WINDOW: 7,
-    TDS_CAUSE_WINDOW: 14,
-    TDS_DRAG_THRESHOLD: 6,
-    TDS_UNDO_MS: 3000,
+    GRAPH_NODE_NAME: 'TO DO 来源图',
     IMPORT_LIMIT: 10 * 1024 * 1024,
     STORAGE_WARN: 3 * 1024 * 1024,
     // F3 · 高频动作合并写盘的防抖窗口（毫秒）
