@@ -1,0 +1,6 @@
+node_modules/
+dist/
+dist-offline/
+release/
+*.local
+.DS_Store

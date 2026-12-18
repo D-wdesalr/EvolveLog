@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="warm">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Evolve Log · 日迹</title>
+<script>
+/* 首屏前读取已有色调，避免刷新时闪烁；切换与持久化在 ACTIONS.setTheme。 */
+(function () {
+  try {
+    var raw = localStorage.getItem('evolve-log');
+    if (!raw) return;
+    var data = JSON.parse(raw);
+    var theme = data && data.settings && data.settings.theme;
+    /* 已知主题 id 必须与 CONFIG.THEMES 同步：改动这里要同时改 src/domain/config.ts。
+       构建期的 scripts/check-theme-ids.mjs 会校验两侧一致，不一致直接失败退出。 */
+    var known = ['warm', 'cream', 'matcha', 'sakura', 'dusk', 'night'];
+    if (known.indexOf(theme) > -1) {
+      document.documentElement.setAttribute('data-theme', theme);
+    }
+  } catch (error) {}
+})();
+</script>
+</head>
+<body>
+<div id="app"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
