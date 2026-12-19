@@ -48,8 +48,17 @@ export interface Settings {
   onboarded: boolean
   sampleInjected: boolean
   sampleDays: string[]
+  /** 演示数据写入过的 weeklies 键，清除演示数据时按它删 */
+  sampleWeeks: string[]
   dismissed: string[]
+  /** 自己接模型：key（沿用旧字段名，导出时清空） */
   modelKey: string
+  /** 自己接模型：模型名称 */
+  modelName: string
+  /** 自己接模型：接口地址；空串 = 默认火山方舟 */
+  modelEndpoint: string
+  /** 模型增强开关：关闭后不发任何请求，只用本地规则 */
+  modelEnhance: boolean
 }
 
 /** TDS 图用户自建节点 */

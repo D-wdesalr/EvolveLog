@@ -7,6 +7,7 @@ import { STATE, pushNotice } from '@/stores/state'
 import { ENGINE } from '@/advice/engine'
 import { DERIVE, GRAPH } from '@/advice/derive'
 import { RENDER } from '@/ui/render'
+import { buildDemoDB, hasUserData as demoHasUserData } from '@/demo/build'
 import type { GraphMark, GraphNode, GraphRole } from '@/domain/types'
 
 // F3/R5 · 节流计时器、失败标志与回滚快照只活在内存里，不进 localStorage
@@ -430,17 +431,31 @@ export const ACTIONS = {
       ACTIONS.persist();
       return true;
     },
-    setModelKey: function (value) {
-      var key = String(value == null ? '' : value).trim();
-      if (!key) return { ok: false, reason: 'empty' };
-      if (key.length > 4096) return { ok: false, reason: 'long' };
-      if (/\s/.test(key)) return { ok: false, reason: 'space' };
-      STATE.db.settings.modelKey = key;
+    setCustomModel: function (name, key, endpoint) {
+      var n = String(name == null ? '' : name).trim();
+      var k = String(key == null ? '' : key).trim();
+      var e = String(endpoint == null ? '' : endpoint).trim();
+      if (!n) return { ok: false, reason: 'empty_name' };
+      if (n.length > 128) return { ok: false, reason: 'long' };
+      if (!k) return { ok: false, reason: 'empty_key' };
+      if (k.length > 4096) return { ok: false, reason: 'long_key' };
+      if (/\s/.test(k)) return { ok: false, reason: 'space' };
+      if (e && (!/^https?:\/\/\S+$/i.test(e) || e.length > 512)) return { ok: false, reason: 'bad_endpoint' };
+      STATE.db.settings.modelName = n;
+      STATE.db.settings.modelKey = k;
+      STATE.db.settings.modelEndpoint = e;
       if (!ACTIONS.persist()) return { ok: false, reason: 'persist' };
       return { ok: true };
     },
-    clearModelKey: function () {
+    clearCustomModel: function () {
+      STATE.db.settings.modelName = '';
       STATE.db.settings.modelKey = '';
+      STATE.db.settings.modelEndpoint = '';
+      if (!ACTIONS.persist()) return { ok: false, reason: 'persist' };
+      return { ok: true };
+    },
+    setModelEnhance: function (on) {
+      STATE.db.settings.modelEnhance = on !== false;
       if (!ACTIONS.persist()) return { ok: false, reason: 'persist' };
       return { ok: true };
     },
@@ -459,128 +474,12 @@ export const ACTIONS = {
       if (!ACTIONS.persist()) return { ok: false, reason: 'persist' };
       return { ok: true, advices: day.advices };
     },
+    // 演示数据：静态种子在 src/demo/dataset.ts，按「今天」锚定并在出口过 STORE.sanitize
     sampleDB: function (todayKey) {
-      var base = UTIL.parseDayKey(todayKey);
-      var sample = STORE.emptyDB();
-      var offsets = [55, 53, 51, 49, 47, 45, 43, 41, 39, 37, 35, 33, 31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 4, 3, 2, 1, 0];
-      var texts = [
-        '读完二叉树遍历的一节', '写出走查代码的三个问题', '看懂递归调用的返回路径',
-        '整理虚拟内存的一页笔记', '复述进程和线程的区别', '画出生产者消费者关系',
-        '背二十个英语核心词', '写完一篇阅读的结构', '改通动态规划的小例子',
-        '看懂哈希冲突的链接法', '讲清 TCP 三次握手', '写一段 SQL 连接查询',
-        '跑通线性回归的示例', '整理梯度下降的方向', '背十个日语常用句',
-        '写完听写里的错句', '拆开作文的第一段', '看懂 HTTP 缓存头部',
-        '写清事件循环的顺序', '复述闭包里的变量', '改好一个深拷贝例子',
-        '跑出链表反转的结果', '看懂双指针的移动条件', '写下归并排序的两步',
-        '看懂链表节点的引用', '拆出链表插入的三个动作', '回想链表插入的顺序',
-        '头结点指针总是接错', '再读链表插入的示例', '链表插入卡在头结点指针'
-      ];
-      var scores = [4, 3, 5, 2, 4, 3, 1, 5, 4, 2, 3, 5, 4, 3, 2, 4, 5, 1, 3, 4, 2, 5, 4, 3, 5, 4, 3, 2, 4, 4];
-      var keyByOffset: Record<number, string> = {};
-
-      offsets.forEach(function (offset, index) {
-        var key = UTIL.dayKey(UTIL.addDays(base, -offset));
-        var day = STORE.emptyDay(key);
-        var entryId = 'sample-e' + UTIL.pad(index + 1);
-        day.entries.push({
-          id: entryId,
-          text: texts[index],
-          at: UTIL.pad(20 + (index % 4)) + ':' + (index % 2 ? '10' : '40'),
-          source: 'manual',
-          adviceId: ''
-        });
-        day.score = scores[index];
-        if (day.score <= 2) day.cause = CONFIG.CAUSES[index % CONFIG.CAUSES.length];
-        day.sealed = offset > 0;
-        sample.days[key] = day;
-        keyByOffset[offset] = key;
-      });
-
-      var extraOffsets = [0, 1, 2, 3, 4, 7, 9, 11, 13, 15];
-      var extraTexts = [
-        '复述一次链表插入过程', '写三行头结点指针', '标出接错指针的位置',
-        '写一行插入顺序', '背五个链表术语', '讲清节点引用的变化',
-        '画出双指针的位置', '写一行归并的边界', '复述链表反转步骤', '改一个闭包的小例子'
-      ];
-      extraOffsets.forEach(function (offset, index) {
-        var doneEntry = index === 1;
-        sample.days[keyByOffset[offset]].entries.push({
-          id: 'sample-e' + (31 + index),
-          text: extraTexts[index],
-          at: UTIL.pad(21 + (index % 3)) + ':20',
-          source: doneEntry ? 'advice' : 'manual',
-          adviceId: doneEntry ? 'sample-a-done' : ''
-        });
-      });
-
-      [
-        { offset: 18, reason: '' },
-        { offset: 6, reason: '太累' }
-      ].forEach(function (item, index) {
-        var key = UTIL.dayKey(UTIL.addDays(base, -item.offset));
-        var day = STORE.emptyDay(key);
-        day.score = index + 1;
-        day.blank = item.reason;
-        day.sealed = true;
-        sample.days[key] = day;
-      });
-
-      function advice(id, key, text, action, state, remindDate) {
-        return {
-          id: id,
-          text: text,
-          action: action,
-          kind: 'method',
-          duration: '15 分钟',
-          success: '写完一行',
-          reason: '同一个卡点在近几天的记录里出现过',
-          basis: [key],
-          anchor: 'point',
-          state: state,
-          remindDate: remindDate || '',
-          expireAt: UTIL.endOfDayISO(remindDate || key),
-          skipReason: '',
-          doneEntryId: '',
-          createdAt: UTIL.endOfDayISO(key)
-        };
-      }
-
-      var yesterday = sample.days[keyByOffset[1]];
-      var accepted = advice('sample-a-remind', keyByOffset[1],
-        '回到头结点指针，只写一行插入顺序', '写一行头结点指针', 'accepted', todayKey);
-      var skipped = advice('sample-a-skip', keyByOffset[1],
-        '把链表插入的过程讲成三句话', '讲三句链表插入', 'skipped', '');
-      skipped.skipReason = '不相关';
-      var offered = advice('sample-a-offer', keyByOffset[1],
-        '把接错的那一步拆成一个动作', '拆出接错的一步', 'offered', '');
-      yesterday.advices = [accepted, skipped, offered];
-
-      var done = advice('sample-a-done', keyByOffset[2],
-        '回到头结点指针，留下一次回顾', '头结点指针回顾', 'done', keyByOffset[1]);
-      done.doneEntryId = 'sample-e32';
-      var expired = advice('sample-a-expired', keyByOffset[2],
-        '把链表插入写成三行步骤', '写三行链表插入', 'expired', keyByOffset[1]);
-      sample.days[keyByOffset[2]].advices = [done, expired];
-
-      // 示例 TDS 图：Java实习（根） → 背八股（S） → 并发（D·unmastered）→ threadlocal（L）
-      //                                            → 基本（D·mastered）
-      sample.graph.nodes = [
-        { id: 'sample-gn-1', parentId: '', text: 'Java实习', role: 'S', mark: '', collapsed: false },
-        { id: 'sample-gn-2', parentId: 'sample-gn-1', text: '背八股', role: 'S', mark: '', collapsed: false },
-        { id: 'sample-gn-3', parentId: 'sample-gn-2', text: '基本', role: 'D', mark: 'mastered', collapsed: false },
-        { id: 'sample-gn-4', parentId: 'sample-gn-2', text: '并发', role: 'D', mark: 'unmastered', collapsed: false },
-        { id: 'sample-gn-5', parentId: 'sample-gn-4', text: 'threadlocal', role: 'L', mark: '', collapsed: false },
-        { id: 'sample-gn-6', parentId: 'sample-gn-4', text: 'synchronized', role: 'L', mark: '', collapsed: false },
-        { id: 'sample-gn-7', parentId: 'sample-gn-1', text: '数据库', role: 'S', mark: '', collapsed: true },
-        { id: 'sample-gn-8', parentId: 'sample-gn-7', text: '索引原理', role: 'D', mark: '', collapsed: false }
-      ];
-      sample.meta.nextGraphId = 100;
-
-      sample.settings.onboarded = true;
-      sample.settings.sampleInjected = true;
-      sample.settings.sampleDays = Object.keys(sample.days).sort();
-      sample.meta.nextEntryId = 41;
-      return STORE.sanitize(sample);
+      return buildDemoDB(todayKey);
+    },
+    hasUserData: function () {
+      return demoHasUserData(STATE.db);
     },
     finishOnboarding: function (withSample) {
       if (STATE.db.settings.onboarded) return { ok: false, reason: 'done' };
@@ -603,7 +502,17 @@ export const ACTIONS = {
             existingIds[n.id] = true;
           }
         });
+        // 合并示例 weeklies（同键已有周评时以现有为准）
+        var injectedWeeks: string[] = [];
+        Object.keys(sample.weeklies).forEach(function (key) {
+          if (next.weeklies[key]) return;
+          next.weeklies[key] = sample.weeklies[key];
+          injectedWeeks.push(key);
+        });
         next.settings.sampleDays = next.settings.sampleDays.concat(injectedDays);
+        next.settings.sampleWeeks = next.settings.sampleWeeks.concat(injectedWeeks.filter(function (key) {
+          return next.settings.sampleWeeks.indexOf(key) === -1;
+        }));
         next.settings.sampleInjected = injectedDays.length > 0;
         next.meta.nextEntryId = Math.max(next.meta.nextEntryId, sample.meta.nextEntryId);
         next.meta.nextGraphId = Math.max(next.meta.nextGraphId, sample.meta.nextGraphId);
@@ -615,6 +524,45 @@ export const ACTIONS = {
         return { ok: false, reason: 'persist' };
       }
       return { ok: true, sample: withSample };
+    },
+    // 载入 / 按今天重新载入演示数据（以今天为 D0）：保留色调、模型配置与 onboarded。
+    // 库里已有用户自己的内容时必须显式传 { replace: true }，否则返回 { ok:false, reason:'user-data' }。
+    // 纯演示状态下再调一次 = 「按今天重新载入」：整份演示数据按今天重建。
+    loadSample: function (options?: { replace?: boolean }) {
+      options = options || {};
+      if (ACTIONS.hasUserData() && options.replace !== true) return { ok: false, reason: 'user-data' };
+      var before = STATE.db;
+      var kept = {
+        theme: before.settings.theme,
+        modelKey: before.settings.modelKey,
+        modelName: before.settings.modelName,
+        modelEndpoint: before.settings.modelEndpoint,
+        modelEnhance: before.settings.modelEnhance
+      };
+      var sample = ACTIONS.sampleDB(UTIL.today());
+      var next = STORE.emptyDB();
+      next.settings.theme = kept.theme;
+      next.settings.modelKey = kept.modelKey;
+      next.settings.modelName = kept.modelName;
+      next.settings.modelEndpoint = kept.modelEndpoint;
+      next.settings.modelEnhance = kept.modelEnhance;
+      next.settings.onboarded = true;
+      next.days = sample.days;
+      next.weeklies = sample.weeklies;
+      next.graph = sample.graph;
+      next.settings.sampleInjected = true;
+      next.settings.sampleDays = sample.settings.sampleDays.slice();
+      next.settings.sampleWeeks = sample.settings.sampleWeeks.slice();
+      next.meta.nextEntryId = sample.meta.nextEntryId;
+      next.meta.nextGraphId = sample.meta.nextGraphId;
+      STATE.db = STORE.sanitize(next);
+      if (!ACTIONS.persist()) {
+        STATE.db = before;
+        return { ok: false, reason: 'persist' };
+      }
+      STATE.ui.settledOn = '';
+      ACTIONS.settle();
+      return { ok: true };
     },
     importData: function (candidate) {
       var before = STATE.db;
@@ -649,9 +597,8 @@ export const ACTIONS = {
       var before = STATE.db;
       var next = STORE.sanitize(STATE.db);
       var sampleDays = next.settings.sampleDays.slice();
-      var daySet: Record<string, boolean> = {};
+      var sampleWeeks = next.settings.sampleWeeks.slice();
       var sampleAdviceIds: Record<string, boolean> = {};
-      sampleDays.forEach(function (key) { daySet[key] = true; });
       Object.keys(next.days).forEach(function (key) {
         next.days[key].advices.forEach(function (item) {
           if (item.id.indexOf('sample-a-') === 0) sampleAdviceIds[item.id] = true;
@@ -662,17 +609,26 @@ export const ACTIONS = {
         if (!day) return;
         day.entries = day.entries.filter(function (entry) { return entry.id.indexOf('sample-e') !== 0; });
         day.advices = day.advices.filter(function (item) { return item.id.indexOf('sample-a-') !== 0; });
-        if (!day.entries.length && !day.advices.length) delete next.days[key];
+        // 整天没有用户条目就删掉（不管上面还挂着演示期生成的 a-* 建议）；还留有用户条目则只留条目、演示字段复位
+        if (!day.entries.length) { delete next.days[key]; return; }
+        day.score = null;
+        day.cause = '';
+        day.blank = '';
+        day.sealed = false;
+        day.advices = [];
       });
       // 清理示例 graph.nodes：id 以 sample-gn- 开头的
       next.graph.nodes = next.graph.nodes.filter(function (n) {
         return n.id.indexOf('sample-gn-') !== 0;
       });
+      // 清理演示写入的周评
+      sampleWeeks.forEach(function (key) { delete next.weeklies[key]; });
       next.settings.dismissed = next.settings.dismissed.filter(function (id) {
         return !sampleAdviceIds[id] && id.indexOf('sample-a-') !== 0;
       });
       next.settings.sampleInjected = false;
       next.settings.sampleDays = [];
+      next.settings.sampleWeeks = [];
       STATE.db = STORE.sanitize(next);
       if (!ACTIONS.persist()) {
         STATE.db = before;

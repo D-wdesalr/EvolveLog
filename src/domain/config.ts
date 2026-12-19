@@ -7,7 +7,7 @@ export const CONFIG = {
     STORAGE_KEY: 'evolve-log',
     BROKEN_KEY: 'evolve-log.broken',
     PRE_CLEAN_KEY: 'evolve-log.pre-clean',
-    VERSION: 5,
+    VERSION: 6,
     THEMES: [
       { id: 'warm', name: '暖阳' },
       { id: 'cream', name: '奶油' },
@@ -42,8 +42,9 @@ export const CONFIG = {
     LLM_KEY: 'evolve-log.llm',
     LLM_ENDPOINT: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
     LLM_MODEL: 'doubao-seed-2-1-lite-260915',
-    LLM_TIMEOUT: 15000,
-    LLM_DAILY_LIMIT: 3,
+    LLM_PROXY_ENDPOINT: (import.meta.env.VITE_LLM_PROXY_URL || '').trim(),
+    LLM_PROXY_TOKEN: (import.meta.env.VITE_LLM_PROXY_TOKEN || '').trim(),
+    LLM_TIMEOUT: 22000,
     LLM_MAX_ADVICE: 3,
     LLM_MIN_ADVICE: 2
   };

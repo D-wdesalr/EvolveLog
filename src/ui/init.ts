@@ -43,6 +43,12 @@ function focusGraphInput(): void {
   try { input.select(); } catch (error) { /* 忽略选中失败 */ }
 }
 
+function modelReady(): boolean {
+  var custom = !!(STATE.db.settings.modelName && STATE.db.settings.modelKey);
+  return STATE.db.settings.modelEnhance !== false &&
+    (custom || !!CONFIG.LLM_PROXY_ENDPOINT);
+}
+
 
 export const INIT = {
     applyTheme: function () {
@@ -176,34 +182,58 @@ export const INIT = {
       STATE.ui.importVersion = 0;
       RENDER.settingsModal();
     },
-    saveModelKey: function () {
-      var input = el<HTMLInputElement>('modelKeyInput');
-      if (!input) return;
-      var result = ACTIONS.setModelKey(input.value);
+    saveCustomModel: function () {
+      var nameInput = el<HTMLInputElement>('customModelName');
+      var keyInput = el<HTMLInputElement>('customModelKey');
+      var endpointInput = el<HTMLInputElement>('customModelEndpoint');
+      if (!nameInput || !keyInput || !endpointInput) return;
+      var result = ACTIONS.setCustomModel(nameInput.value, keyInput.value, endpointInput.value);
       if (result.ok) {
-        input.value = '';
+        nameInput.value = STATE.db.settings.modelName;
+        keyInput.value = '';
+        endpointInput.value = STATE.db.settings.modelEndpoint;
         STATE.ui.modelNote = '已保存到这台设备。';
-      } else if (result.reason === 'empty') {
-        STATE.ui.modelNote = '先粘贴一个 key 再保存。';
+      } else if (result.reason === 'empty_name') {
+        STATE.ui.modelNote = '先填写模型名称再保存。';
+      } else if (result.reason === 'empty_key') {
+        STATE.ui.modelNote = '先填写模型 key 再保存。';
+      } else if (result.reason === 'long') {
+        STATE.ui.modelNote = '模型名称太长了，没有保存。';
+      } else if (result.reason === 'long_key') {
+        STATE.ui.modelNote = '这个 key 太长了，没有保存。';
       } else if (result.reason === 'space') {
         STATE.ui.modelNote = 'key 里不要有空格或换行。';
-      } else if (result.reason === 'long') {
-        STATE.ui.modelNote = '这个 key 太长了，没有保存。';
+      } else if (result.reason === 'bad_endpoint') {
+        STATE.ui.modelNote = '接口地址需要以 http:// 或 https:// 开头。';
       } else {
         STATE.ui.modelNote = CONFIG.SAVE_FAIL_NOTICE;
       }
       RENDER.settings();
     },
-    clearModelKey: function () {
-      var result = ACTIONS.clearModelKey();
-      STATE.ui.modelNote = result.ok ? '已清除，回到本地规则。' : CONFIG.SAVE_FAIL_NOTICE;
+    clearCustomModel: function () {
+      var result = ACTIONS.clearCustomModel();
+      if (result.ok) {
+        var nameInput = el<HTMLInputElement>('customModelName');
+        var keyInput = el<HTMLInputElement>('customModelKey');
+        var endpointInput = el<HTMLInputElement>('customModelEndpoint');
+        if (nameInput) nameInput.value = '';
+        if (keyInput) keyInput.value = '';
+        if (endpointInput) endpointInput.value = '';
+      }
+      STATE.ui.modelNote = result.ok ? '已清除，回到内置免费模型。' : CONFIG.SAVE_FAIL_NOTICE;
+      RENDER.settings();
+    },
+    toggleModelEnhance: function () {
+      var on = STATE.db.settings.modelEnhance !== false;
+      var result = ACTIONS.setModelEnhance(!on);
+      STATE.ui.modelNote = result.ok ? '' : CONFIG.SAVE_FAIL_NOTICE;
       RENDER.settings();
     },
     enhanceAdvices: function (dayKey) {
       var token = STATE.ui.llmToken + 1;
       STATE.ui.llmToken = token;
       if (STATE.ui.llmBusy) return;
-      if (!STATE.db.settings.modelKey) return;
+      if (!modelReady()) return;
       var day = STATE.db.days[dayKey];
       if (!day || !day.sealed || !day.advices.length) return;
       var dbRef = STATE.db;
@@ -236,10 +266,6 @@ export const INIT = {
           RENDER.seal();
           RENDER.modal();
           return;
-        }
-        if (result && result.status === 'skip' && result.reason === 'limit') {
-          STATE.ui.llmNote = '今天 ' + CONFIG.LLM_DAILY_LIMIT + ' 次模型调用用完了，这次用本地分析';
-          STATE.ui.llmNoteDay = dayKey;
         }
         RENDER.seal();
         RENDER.modal();
@@ -335,6 +361,31 @@ export const INIT = {
       if (withSample) pushNotice('把一张卡片拖到另一张卡片上，就能记下它们的关系');
       goPage('today').then(function () { INIT.all(); });
     },
+    // 演示数据：未载入时直接载入；有用户内容时先弹确认（replace=true）再载入；纯演示状态再点 = 按今天重新载入
+    loadDemo: function (replace?: boolean) {
+      var result = ACTIONS.loadSample({ replace: replace === true });
+      if (!result.ok) {
+        if (result.reason === 'user-data') {
+          STATE.ui.settingsModal = 'demo-load';
+          RENDER.settingsModal();
+        }
+        return;
+      }
+      STATE.ui.settingsModal = '';
+      STATE.ui.importPending = null;
+      STATE.ui.importVersion = 0;
+      STATE.ui.importDraft = '';
+      STATE.ui.importError = '';
+      INIT.resetDataViews();
+      INIT.applyTheme();
+      goPage('today').then(function () { INIT.all(); });
+    },
+    clearDemo: function () {
+      if (!ACTIONS.clearSample()) return;
+      STATE.ui.settingsModal = '';
+      INIT.resetDataViews();
+      INIT.all();
+    },
     bindSettings: function () {
       var page = document.querySelector('.page[data-page="settings"]');
       page.addEventListener('click', function (event) {
@@ -351,10 +402,18 @@ export const INIT = {
         } else if (action === 'clear-open') {
           STATE.ui.settingsModal = 'clear';
           RENDER.settingsModal();
+        } else if (action === 'model-enhance-toggle') {
+          INIT.toggleModelEnhance();
         } else if (action === 'model-save') {
-          INIT.saveModelKey();
+          INIT.saveCustomModel();
         } else if (action === 'model-clear') {
-          INIT.clearModelKey();
+          INIT.clearCustomModel();
+        } else if (action === 'demo-load') {
+          INIT.loadDemo(false);
+        } else if (action === 'demo-reload') {
+          if (!ACTIONS.hasUserData()) INIT.loadDemo(false);
+        } else if (action === 'demo-clear') {
+          INIT.clearDemo();
         }
       });
 
@@ -419,6 +478,8 @@ export const INIT = {
           var hasFuture = Object.keys(STATE.db.days).some(function (key) { return key > UTIL.today(); });
           if (hasFuture) pushNotice('这份数据里有今天之后的日期，那几天的建议先不结算。');
           INIT.all();
+        } else if (action === 'demo-confirm') {
+          INIT.loadDemo(true);
         } else if (action === 'clear-confirm') {
           if (!ACTIONS.clearData()) return;
           STATE.ui.settingsModal = '';
@@ -545,7 +606,7 @@ export const INIT = {
           RENDER.adviceEntry();
           RENDER.head();
           if (result && result.ok && result.generated > 0) {
-            if (STATE.db.settings.modelKey) {
+            if (modelReady()) {
               STATE.ui.llmPending = true;
               STATE.ui.llmPendingDay = dayKey;
               STATE.ui.modal = 'advice';

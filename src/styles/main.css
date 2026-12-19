@@ -328,6 +328,8 @@
     transition: color 150ms ease;
   }
   .link-button:hover { color: var(--accent); }
+  .link-button:disabled { opacity: .38; cursor: default; }
+  .link-button:disabled:hover { color: var(--ink-2); }
 
   /* D1 三页共用的小件（对齐原型 evolve-log.html） */
   .btn-dark {
@@ -1179,6 +1181,7 @@
   .settings-row__name { margin: 0; font-size: 13.5px; }
   .settings-row__note { margin: 3px 0 0; color: var(--ink-2); font-size: 11.5px; line-height: 1.7; }
   .settings-row__action { flex: none; }
+  .settings-row--demo { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line); }
   .settings-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
   .settings-textarea {
     display: block;

@@ -11,6 +11,7 @@
     "build:single": "vite build --mode single",
     "preview": "vite preview",
     "typecheck": "vue-tsc -p tsconfig.json --noEmit && vue-tsc -p tsconfig.strict.json --noEmit",
+    "check:demo": "node scripts/check-demo-data.mjs",
     "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1"
   },
   "dependencies": {

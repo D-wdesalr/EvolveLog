@@ -3,4 +3,5 @@ dist/
 dist-offline/
 release/
 *.local
+server/llm-proxy/.env
 .DS_Store

@@ -26,6 +26,22 @@ interface SendResult {
   content?: string
 }
 
+/** 底层 POST JSON 的结果 */
+interface PostResult {
+  ok: boolean
+  status?: number
+  data?: unknown
+  error?: string
+  retryable?: boolean
+}
+
+/** 「自己接模型」的配置 */
+interface CustomModel {
+  modelName: string
+  modelKey: string
+  endpoint: string
+}
+
 /** LLM.run 的结果：model / local / skip 三种状态 */
 interface RunResult {
   status: string
@@ -255,12 +271,12 @@ export const LLM = {
       }
       return typeof content === 'string' ? content : '';
     },
-    sendOnce: function (apiKey: string, prompt: string): Promise<SendResult> {
+    postJson: function (url: string, headers: Record<string, string>, body: string): Promise<PostResult> {
       return new Promise(function (resolve) {
         var settled = false;
         var timer: number | null = null;
         var controller: AbortController | null = null;
-        function finish(result: SendResult) {
+        function finish(result: PostResult) {
           if (settled) return;
           settled = true;
           if (timer !== null) window.clearTimeout(timer);
@@ -280,23 +296,14 @@ export const LLM = {
 
         var options: RequestInit = {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + apiKey
-          },
-          body: JSON.stringify({
-            model: CONFIG.LLM_MODEL,
-            messages: [{ role: 'user', content: prompt }],
-            temperature: 0.4,
-            max_tokens: 1200,
-            thinking: { type: 'disabled' }
-          })
+          headers: headers,
+          body: body
         };
         if (controller) options.signal = controller.signal;
 
         var call: Promise<Response>;
         try {
-          call = window.fetch(CONFIG.LLM_ENDPOINT, options);
+          call = window.fetch(url, options);
         } catch (error) {
           finish({ ok: false, error: 'network', retryable: true });
           return;
@@ -315,29 +322,69 @@ export const LLM = {
             return;
           }
           Promise.resolve(jsonCall).then(function (data) {
-            if (STORE.isObject(data) && data.error) {
-              finish({ ok: false, error: 'api', retryable: false });
-              return;
-            }
-            finish({ ok: true, content: LLM.readContent(data) });
+            finish({ ok: true, status: status, data: data });
           }, function () {
-            finish({ ok: false, error: 'parse', retryable: false });
+            finish({ ok: false, error: 'parse', status: status, retryable: false });
           });
         }, function () {
           finish({ ok: false, error: 'network', retryable: true });
         });
       });
     },
+    sendProxy: function (prompt: string): Promise<SendResult> {
+      var headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (CONFIG.LLM_PROXY_TOKEN) headers['X-App-Token'] = CONFIG.LLM_PROXY_TOKEN;
+      return LLM.postJson(CONFIG.LLM_PROXY_ENDPOINT, headers, JSON.stringify({ prompt: prompt })).then(function (result): SendResult {
+        // 主备切换在代理内部完成，前端不再重试
+        if (!result.ok) return { ok: false, error: 'proxy', status: result.status, retryable: false };
+        if (!STORE.isObject(result.data) || result.data.ok !== true) {
+          return { ok: false, error: 'proxy', status: result.status, retryable: false };
+        }
+        var content: unknown = result.data.content;
+        return { ok: true, content: typeof content === 'string' ? content : '' };
+      });
+    },
+    sendCustom: function (prompt: string, custom: CustomModel): Promise<SendResult> {
+      var payload: Record<string, unknown> = {
+        model: custom.modelName,
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.4,
+        max_tokens: custom.endpoint ? 2000 : 1200
+      };
+      // 走默认方舟地址时沿用 thinking:disabled；其他 OpenAI 兼容地址不带该字段
+      if (!custom.endpoint) payload.thinking = { type: 'disabled' };
+      var headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + custom.modelKey
+      };
+      var url = custom.endpoint || CONFIG.LLM_ENDPOINT;
+      return LLM.postJson(url, headers, JSON.stringify(payload)).then(function (result): SendResult {
+        if (!result.ok) {
+          return { ok: false, error: result.error, status: result.status, retryable: result.retryable };
+        }
+        if (STORE.isObject(result.data) && result.data.error) {
+          return { ok: false, error: 'api', status: result.status, retryable: false };
+        }
+        return { ok: true, content: LLM.readContent(result.data) };
+      });
+    },
     run: function (db: DB, key: string): Promise<RunResult> {
-      var apiKey = db.settings.modelKey;
-      if (typeof apiKey !== 'string' || !apiKey) return Promise.resolve({ status: 'skip', reason: 'nokey' });
+      var enhance = db.settings.modelEnhance !== false;
+      var custom: CustomModel = {
+        modelName: String(db.settings.modelName == null ? '' : db.settings.modelName).trim(),
+        modelKey: String(db.settings.modelKey == null ? '' : db.settings.modelKey).trim(),
+        endpoint: String(db.settings.modelEndpoint == null ? '' : db.settings.modelEndpoint).trim()
+      };
+      var customReady = !!custom.modelName && !!custom.modelKey;
+      var useProxy = !!CONFIG.LLM_PROXY_ENDPOINT;
+      if (!enhance || (!customReady && !useProxy)) return Promise.resolve({ status: 'skip', reason: 'nokey' });
       var prompt = LLM.prompt(db, key);
       if (!prompt) return Promise.resolve({ status: 'skip', reason: 'day' });
 
       function attempt(round: number): Promise<RunResult> {
-        var slot = STORE.llmConsume(UTIL.today());
-        if (!slot.ok) return Promise.resolve({ status: 'skip', reason: slot.reason });
-        return LLM.sendOnce(apiKey, prompt).then(function (result) {
+        STORE.llmConsume(UTIL.today());
+        var send = customReady ? LLM.sendCustom(prompt, custom) : LLM.sendProxy(prompt);
+        return send.then(function (result) {
           if (!result.ok) {
             if (result.retryable && round === 0) return attempt(1);
             return { status: 'local', reason: result.error };

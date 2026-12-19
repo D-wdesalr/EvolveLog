@@ -19,12 +19,22 @@
 npm install          # 或 npm ci（package-lock.json 已入库，换机推荐）
 npm run dev          # 本地开发服务
 npm run typecheck    # 类型检查（主配置 + 严格配置两份 tsconfig）
+npm run check:demo   # 演示数据校验（今日建议 / 信号 / 周评 / 日志流 / TDS 的实跑断言）
 npm run build        # 产出 dist/
 npm run build:single # 产出 dist-offline/ 单文件离线包
 npm run release      # 构建 + 体积闸门 + 打包 zip（发版只走这一条）
 ```
 
 `npm run release` 会依次执行 `build` → `build:single` → 断言 `dist-offline/index.html` < 300KB → 打包到 `release/evolve-log-offline-<yyyyMMdd>.zip`。任一环节失败即退出，不会产出 zip。
+
+### 构建期环境变量（模型代理）
+
+| 变量 | 说明 |
+|---|---|
+| `VITE_LLM_PROXY_URL` | 内置模型代理地址，形如 `https://<函数地址>/api/advice`；不传时默认用户只剩本地规则（回滚开关） |
+| `VITE_LLM_PROXY_TOKEN` | 与代理侧 `APP_TOKEN` 同值，随请求头发送 `X-App-Token`（可能为空） |
+
+`VITE_*` 在构建期注入，修改后必须重新构建。代理端实现、部署步骤与自测命令见 [`server/llm-proxy/README.md`](server/llm-proxy/README.md)。
 
 ## 环境基线
 
@@ -43,6 +53,7 @@ src/advice/   规则引擎、AI 调用、图派生（engine / llm / derive）
 src/ui/       命令式渲染与事件绑定（render / init / dom）
 src/views/    五个页面外壳（Vue 只做挂载与路由）
 src/router/   路由
+server/       无状态 Serverless 代码（llm-proxy：内置模型代理，不参与 Vite 构建）
 ```
 
 分层约定：持久化写入只允许出现在 `src/storage/db.ts`；业务写操作走 `src/stores/actions.ts`；`engine` / `derive` 保持纯函数；渲染层只读 `STATE` 与派生结果。
@@ -101,9 +112,41 @@ TD（`/td`）唯一的手工写入口是「把一张卡片拖到另一张卡片�
 **建议流**
 
 5. 记 1 条 → 打分 5 → 生成建议 → 接受 1 条 → 次日提醒出现。
-6. 不填 key 时，生成建议全程无网络请求（DevTools Network 为空）。
-7. 填一个错误 key → 生成建议时提示「已切到本地分析」，记录与建议不受影响。
+6. 关闭模型增强时，生成建议全程无网络请求（DevTools Network 为空）。
+7. 配置一个错误的自定义模型（错 key / 错地址）→ 生成建议时提示「已切到本地分析」，记录与建议不受影响。
+8. 不填任何东西、模型增强开 → 封存 → 走内置代理出模型建议（Network 只有一条到代理的 `/api/advice`，无任何厂商 key）。
+9. 断开代理 / 上游不可用 → 提示「已切到本地分析」，本地 2–3 条建议照出，不弹报错、记录不受影响。
+10. 旧数据带 `modelKey`、无 `modelName` → 刷新后自动迁移为「已配置 · doubao-seed-2-1-lite-260915」，封存时直连方舟。
+11. 配置自己的模型（模型名称 + 方舟 key，接口地址留空）→ 封存请求直达 `ark.cn-beijing.volces.com`，不出现 `/api/advice`；清除后恢复走内置代理。
+
+**演示数据**
+
+- 首次引导点「先看看示例」→ 今天页 2 条记录 / 未封存 / 4 分；点「生成建议」得到「线程池 → JUC 工具类」与「IO 与 NIO / 字节流」两张卡，来源分支不同；日志流 48 天 · 62 条 · 空白 10 · 低分 12；周回顾近 5 周有意愿、本周留空、可翻 8 周；TDS 36 格、Redis 折叠 3 格。
+- 设置 → 演示数据 →「按今天重新载入」→ 示例整体挪到今天；「清除演示数据」→ 演示内容消失、自己新增的记录保留。
+- 示例状态下自己加 1 条记录：设置页文案变为「已载入 · 其中包含你自己新增的内容…」且「按今天重新载入」置灰；「清除演示数据」后只剩自己那条。
+- 有自己记录时点「载入演示数据」→ 出现确认弹层；取消零改动，确认后清空本机记录并载入示例（色调与模型设置保留）。
 
 **视觉**
 
-8. 六套主题切换全部生效；搜索 `#` 十六进制颜色，应只出现在 CSS 变量层。
+12. 六套主题切换全部生效；搜索 `#` 十六进制颜色，应只出现在 CSS 变量层。
+
+## 演示数据
+
+一套虚构的「Java 后端冲刺 · 8 周」示例，用来把今天页 / 日志流 / 周回顾 / TDS 四个页面一次看全。
+
+- 种子：`src/demo/dataset.ts`（8 个滚动周、48 个有数据日 = 38 天有记录 + 10 天带原因空白、62 条记录、36 个 TDS 节点）；`src/demo/build.ts` 按注入日把种子锚定成 DB（纯函数，出口过 `STORE.sanitize`），并导出 `hasUserData(db)` 判断库里有没有用户自己的内容。
+- 两个入口：首次引导的「先看看示例」；设置页 → 数据 → **演示数据**（载入演示数据 / 按今天重新载入 / 清除演示数据）。隔天再打开时，示例的「今天」停在注入日，点「按今天重新载入」把整段示例挪到今天。
+- 载入会替换本机现有记录（保留色调与模型设置）；库里已有用户新增的内容时，必须先经确认弹层，或先「清除演示数据」。
+- 清除只删演示内容（`sample-e*` 记录、`sample-a*` 建议、`sample-gn-*` 节点、`sampleWeeks` 登记的周评）；自己加的内容保留，整天没有用户条目的日期整天移除。
+- `settings.sampleWeeks` 记录演示写入的周评键（数据版本 `VERSION = 6`）。
+- 演示提示：开着「模型增强」且构建带代理地址（或配了自定义模型）时，封存「今天」会先走模型增强，建议卡由模型返回；要稳定复现本地规则的两张固定卡，先在设置里关闭模型增强。
+- 改动 `src/demo/`、`src/advice/engine.ts`、`src/advice/derive.ts` 或导出模板后，跑 `npm run check:demo`（对基准日 2026-12-19 锁定今日两张卡原文、周评 5 个意愿、周回顾范围 [-7, 0]、日志流 48 / 10 / 12、TDS 36 节点等）。
+
+## 模型代理
+
+一行架构：浏览器封存当天记录 →（未配置自己的模型时）`POST {代理}/api/advice { prompt }` → 智谱 `glm-4.7-flash` → 方舟备 1 / 备 2 → 全挂 502 回落本地规则；配置了「自己接模型」则直连用户填的接口，不经过代理。
+
+- 默认开启「模型增强」，关闭后不发任何网络请求，只用本地规则。
+- 密钥只在函数环境变量里，前端产物不含任何厂商 key。
+- 代理端环境变量（`ZHIPU_API_KEY`、`ARK_API_KEY`、`ARK_MODELS`、`ALLOWED_ORIGINS`、`APP_TOKEN` 等）与部署步骤见 [`server/llm-proxy/README.md`](server/llm-proxy/README.md) 与 `.env.example`。
+- **停用 / 回滚**：不传 `VITE_LLM_PROXY_URL` 重新执行 `npm run release` → 默认用户回到本地规则（配了自定义模型仍可用）；或在云控制台停用 / 删除函数，上游侧只改环境变量。

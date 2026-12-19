@@ -6,6 +6,7 @@ import { UTIL } from '@/domain/util'
 import { STORE } from '@/storage/db'
 import { STATE as SESSION_STATE, resetAdviceModal, type UIState } from '@/stores/state'
 import { DERIVE, GRAPH } from '@/advice/derive'
+import { hasUserData } from '@/demo/build'
 import { trapFocus, releaseFocus } from '@/ui/focus'
 import type { DB, GraphMark, GraphNode, GraphRole } from '@/domain/types'
 
@@ -1225,18 +1226,60 @@ export const RENDER = {
       var input = el<HTMLTextAreaElement>('importText');
       if (input.value !== STATE.ui.importDraft) input.value = STATE.ui.importDraft;
 
-      var modelState = el('modelKeyState');
-      if (modelState) {
-        modelState.textContent = STATE.db.settings.modelKey
-          ? '已保存 · ' + UTIL.maskKey(STATE.db.settings.modelKey)
-          : '未填写 · 只用本地规则';
+      var settings = STATE.db.settings;
+      var customState = el('customModelState');
+      if (customState) {
+        if (settings.modelName && settings.modelKey) {
+          customState.textContent = '已配置 · ' + settings.modelName + ' · key ' + UTIL.maskKey(settings.modelKey);
+        } else if (CONFIG.LLM_PROXY_ENDPOINT) {
+          customState.textContent = '未配置 · 使用内置免费模型';
+        } else {
+          customState.textContent = '未配置 · 只用本地规则';
+        }
       }
+      var enhanceOn = settings.modelEnhance !== false;
+      var enhanceState = el('modelEnhanceState');
+      if (enhanceState) {
+        enhanceState.textContent = enhanceOn
+          ? '已开启 · 封存时用模型增强建议'
+          : '已关闭 · 只用本地规则，不发出任何请求';
+      }
+      var enhanceBtn = el<HTMLButtonElement>('modelEnhanceBtn');
+      if (enhanceBtn) enhanceBtn.textContent = enhanceOn ? '关闭模型增强' : '开启模型增强';
       var modelClear = el('modelClear');
-      if (modelClear) modelClear.hidden = !STATE.db.settings.modelKey;
+      if (modelClear) modelClear.hidden = !(settings.modelName || settings.modelKey);
       var modelNote = el('modelNote');
       if (modelNote) {
         modelNote.textContent = STATE.ui.modelNote;
         modelNote.hidden = !STATE.ui.modelNote;
+      }
+
+      // 演示数据行：未载入 / 已载入（纯演示）/ 已载入（含用户自己的内容）
+      var demoState = el('demoState');
+      if (demoState) {
+        var demoInjected = settings.sampleInjected;
+        var demoLoad = el<HTMLButtonElement>('demoLoad');
+        var demoLinks = el('demoLinks');
+        var demoReload = el<HTMLButtonElement>('demoReload');
+        var demoClear = el<HTMLButtonElement>('demoClear');
+        if (!demoInjected) {
+          demoState.textContent = '一套 8 周的示例记录，用来把五个页面一次看全；随时可以一键清除，不会删掉你自己加的内容。';
+          if (demoLoad) demoLoad.hidden = false;
+          if (demoLinks) demoLinks.hidden = true;
+        } else {
+          var demoDays = settings.sampleDays.slice().sort();
+          var demoAnchor = demoDays.length ? UTIL.monthDay(demoDays[demoDays.length - 1]) : '';
+          if (hasUserData(STATE.db)) {
+            demoState.textContent = '已载入 · 其中包含你自己新增的内容。先「清除演示数据」再重新载入；清除只删演示内容，你自己的记录会保留。';
+            if (demoReload) demoReload.disabled = true;
+          } else {
+            demoState.textContent = '已载入 · 以 ' + demoAnchor + ' 为今天。隔天再打开时，点「按今天重新载入」把整段示例挪到今天。';
+            if (demoReload) demoReload.disabled = false;
+          }
+          if (demoLoad) demoLoad.hidden = true;
+          if (demoLinks) demoLinks.hidden = false;
+          if (demoClear) demoClear.hidden = false;
+        }
       }
     },
     settingsFrame: function (title, description) {
@@ -1319,6 +1362,19 @@ export const RENDER = {
         clearActions.appendChild(confirmClear);
         clearActions.appendChild(cancelClear);
         frame.panel.appendChild(clearActions);
+      } else if (name === 'demo-load') {
+        frame = RENDER.settingsFrame('载入演示数据', '演示数据只用于体验，全部是虚构内容。');
+        frame.panel.appendChild(RENDER.node('p', 'confirm-text', '会先清空这台设备现有的记录，再载入演示数据；色调和模型设置保留。建议先导出。'));
+        var demoActions = RENDER.node('div', 'settings-actions');
+        var confirmDemo = RENDER.node<HTMLButtonElement>('button', 'button-primary', '确认载入');
+        confirmDemo.type = 'button';
+        confirmDemo.setAttribute('data-action', 'demo-confirm');
+        var cancelDemo = RENDER.node<HTMLButtonElement>('button', 'button-quiet', '取消');
+        cancelDemo.type = 'button';
+        cancelDemo.setAttribute('data-action', 'settings-close');
+        demoActions.appendChild(confirmDemo);
+        demoActions.appendChild(cancelDemo);
+        frame.panel.appendChild(demoActions);
       } else {
         if (wasOpen) releaseFocus();
         root.replaceChildren();

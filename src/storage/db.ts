@@ -27,8 +27,12 @@ export const STORE = {
           onboarded: false,
           sampleInjected: false,
           sampleDays: [],
+          sampleWeeks: [],
           dismissed: [],
-          modelKey: ''
+          modelKey: '',
+          modelName: '',
+          modelEndpoint: '',
+          modelEnhance: true
         },
         graph: { nodes: [] },
         meta: { nextEntryId: 1, nextGraphId: 1 }
@@ -197,12 +201,23 @@ export const STORE = {
             return UTIL.isDayKey(key) && list.indexOf(key) === index;
           }).map(function (key: unknown) { return String(key); })
         : [];
+      clean.settings.sampleWeeks = Array.isArray(settings.sampleWeeks)
+        ? settings.sampleWeeks.filter(function (key: unknown, index: number, list: unknown[]) {
+            return typeof key === 'string' && /^\d{4}-W\d{2}$/.test(key) && list.indexOf(key) === index;
+          }).map(function (key: unknown) { return String(key); })
+        : [];
       clean.settings.dismissed = Array.isArray(settings.dismissed)
         ? settings.dismissed.filter(function (id: unknown, index: number, list: unknown[]) {
             return typeof id === 'string' && !!id && list.indexOf(id) === index;
           }).map(function (id: unknown) { return String(id); })
         : [];
       clean.settings.modelKey = typeof settings.modelKey === 'string' ? settings.modelKey : '';
+      clean.settings.modelName = typeof settings.modelName === 'string' ? settings.modelName.trim() : '';
+      clean.settings.modelEndpoint = typeof settings.modelEndpoint === 'string' &&
+        /^https?:\/\/\S+$/i.test(settings.modelEndpoint.trim()) ? settings.modelEndpoint.trim() : '';
+      clean.settings.modelEnhance = settings.modelEnhance !== false;
+      // 旧数据迁移：旧版存过 key 但没有 modelName → 视为「自己的模型 = 当初那个方舟 lite」
+      if (clean.settings.modelKey && !clean.settings.modelName) clean.settings.modelName = CONFIG.LLM_MODEL;
 
       var rawGraph: Record<string, unknown> = STORE.isObject(source.graph) ? source.graph : {};
       var rawNodes: unknown[] = Array.isArray(rawGraph.nodes) ? rawGraph.nodes : [];
@@ -372,13 +387,11 @@ export const STORE = {
       var count = parsed.count;
       return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : 0;
     },
-    llmConsume: function (todayKey: string): { ok: boolean; reason?: string; used: number; limit?: number } {
+    llmConsume: function (todayKey: string): { ok: boolean; used: number } {
+      // 不限制调用次数：仅尽力记录当天调用次数，写盘失败也不拦截请求
       var used = STORE.llmUsage(todayKey);
-      if (used >= CONFIG.LLM_DAILY_LIMIT) return { ok: false, reason: 'limit', used: used };
-      if (!STORE.writeKey(CONFIG.LLM_KEY, JSON.stringify({ date: todayKey, count: used + 1 }))) {
-        return { ok: false, reason: 'persist', used: used };
-      }
-      return { ok: true, used: used + 1, limit: CONFIG.LLM_DAILY_LIMIT };
+      STORE.writeKey(CONFIG.LLM_KEY, JSON.stringify({ date: todayKey, count: used + 1 }));
+      return { ok: true, used: used + 1 };
     },
     exportText: function (db: DB): string {
       var copy: DB = JSON.parse(JSON.stringify(db));
